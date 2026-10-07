@@ -1,0 +1,17 @@
+workflow,step,question,principle,observation,issue,change,status
+Product Search,1,Is the correct action obvious?,Recognition over recall,Search field is clearly visible with visible "Search products" label,No,,,pending
+Product Search,2,Is the action available?,Visibility,Search field has Input component with label and placeholder,No,,,pending
+Product Search,3,Will the user understand the system response?,Feedback,LoadingState spinner shows during search,No,,,pending
+Product Search,4,Can the task be completed without relying on unnecessary memory?,Recognition,Search results show product name, category, status badge, and Check availability button,No,,,pending
+Product Search,5,Is warehouse/location information visible?,Recognition,Availability table shows warehouse name, unit, quantity, and status badge per location,No,,,pending
+Product Search,6,Is stock status interpretable?,Recognition,StatusBadge with availability type uses green/amber/red colors,No,,,pending
+Product Search,7,Is there a useful empty state?,Error recovery,EmptyState shows "No products found" with search term,No,,,pending
+Product Search,8,Is there a useful error state?,Error recovery,Alert type=error shows at top of page with dismiss,No,,,pending
+Wholesale Order,1,Is the correct action obvious?,Visibility,Wholesale/Retail toggle uses Button components with clear labels,No,,,pending
+Wholesale Order,2,Is customer selection available?,Recognition,Customer Select component visible when Wholesale mode selected,No,,,pending
+Wholesale Order,3,Is the order total visible?,Feedback,Total calculated and displayed in real-time below line items,No,,,pending
+Wholesale Order,4,Is the confirmation clear?,Feedback,Success Alert shows sale ID and total amount,No,,,pending
+Wholesale Order,5,Is payment status visible?,Recognition,PaymentsPage shows StatusBadge for each payment,No,,,pending
+Wholesale Order,6,Is delivery status visible?,Recognition,DeliveriesPage shows StatusBadge for each delivery,No,,,pending
+Wholesale Order,7,Is there a clear next step?,Navigation,Navigate sidebar to Payments then Deliveries,No,,,pending
+Wholesale Order,8,Can errors be recovered from?,Error recovery,Error Alert dismissible with clear message,No,,,pending

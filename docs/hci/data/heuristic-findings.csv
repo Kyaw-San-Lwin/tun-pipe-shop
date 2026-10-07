@@ -1,0 +1,35 @@
+page,issue,heuristic,severity,change,before_after_observation,evidence,status
+Product Search,Search input had only placeholder, no visible label,H6,2,Added visible label via shared Input component,"Label now always visible; placeholder retained",Code inspection + build verified,done
+Product Search,Product status shown as raw text,H1,2,Replaced with StatusBadge,"Status rendered as color-coded badge",Code inspection + build verified,done
+Product Search,Search loading state was inline p tag,H4,1,Replaced with LoadingState,"Consistent spinner and text",Code inspection + build verified,done
+Product Details,Product status shown as raw text in header,H1,2,Replaced with StatusBadge,"Status visible as color-coded badge",Code inspection + build verified,done
+Product Details,Modal forms used inline form elements,H4,2,Replaced with Input and Select shared components,"Consistent label/input association",Code inspection + build verified,done
+Product Details,Table action buttons used raw button,H4,1,Replaced with Button ghost/destructive variants,"Consistent action button styling",Code inspection + build verified,done
+Goods Receiving,Receipt status shown as raw text,H1,2,Replaced with StatusBadge,"Status visible as color-coded badge",Code inspection + build verified,done
+Goods Receiving,Modal forms used inline form elements,H4,2,Replaced with Input and Select shared components,"Consistent label/input association",Code inspection + build verified,done
+Goods Receiving,View button used raw button,H4,1,Replaced with Button ghost variant,"Consistent action button styling",Code inspection + build verified,done
+Sales,Tab buttons used raw button with inline classes,H4,2,Replaced with Button primary/secondary variants,"Consistent tab button styling with focus ring",Code inspection + build verified,done
+Sales,Wholesale customer select used inline select,H4,2,Replaced with Select component,"Consistent label association and styling",Code inspection + build verified,done
+Sales Returns,Misleading LoadingState text in SaleSelectionList,H1,3,Split into proper loading and empty states;"LoadingState only during actual fetch; EmptyState for no results",Code inspection + build verified,done
+Categories,Modal form used inline form elements,H4,2,Replaced with Input and Select shared components,"Consistent label/input association",Code inspection + build verified,done
+Categories,Warning alert when no active categories,H5,2,Added Alert type=warning,"Users receive guidance before creating products",Code inspection + build verified,done
+Categories,Table action buttons used raw button,H4,1,Replaced with Button ghost/destructive variants,"Consistent action button styling",Code inspection + build verified,done
+Customers,Modal form used inline form elements,H4,2,Replaced with Input and Select shared components,"Consistent label/input association",Code inspection + build verified,done
+Customers,Table action buttons used raw button,H4,1,Replaced with Button ghost/destructive variants,"Consistent action button styling",Code inspection + build verified,done
+Suppliers,Modal form used inline form elements,H4,2,Replaced with Input and Select shared components,"Consistent label/input association",Code inspection + build verified,done
+Suppliers,Table action buttons used raw button,H4,1,Replaced with Button ghost/destructive variants,"Consistent action button styling",Code inspection + build verified,done
+Warehouses,Modal form used inline form elements,H4,2,Replaced with Input and Select shared components,"Consistent label/input association",Code inspection + build verified,done
+Warehouses,Table action buttons used raw button,H4,1,Replaced with Button ghost/destructive variants,"Consistent action button styling",Code inspection + build verified,done
+Users,Modal form used inline form elements,H4,2,Replaced with Input and Select shared components,"Consistent label/input association",Code inspection + build verified,done
+Users,Table action buttons used raw button,H4,1,Replaced with Button ghost/destructive variants,"Consistent action button styling",Code inspection + build verified,done
+Products,Modal form used inline form elements,H4,2,Replaced with Input and Select shared components,"Consistent label/input association",Code inspection + build verified,done
+Products,Warning alert when no active categories,H5,2,Added Alert type=warning,"Users receive guidance before adding products",Code inspection + build verified,done
+Products,Table action buttons used raw button,H4,1,Replaced with Button ghost/destructive variants,"Consistent action button styling",Code inspection + build verified,done
+Inventory,Modal forms used inline form elements,H4,2,Replaced with Input and Select shared components,"Consistent label/input association",Code inspection + build verified,done
+Inventory,Table action buttons used raw button,H4,1,Replaced with Button ghost variant,"Consistent action button styling",Code inspection + build verified,done
+Payments,Modal form used inline form elements,H4,2,Replaced with Input and Select shared components,"Consistent label/input association",Code inspection + build verified,done
+Payments,Table action button used raw button,H4,1,Replaced with Button ghost variant,"Consistent action button styling",Code inspection + build verified,done
+Deliveries,Modal form used inline form elements,H4,2,Replaced with Input and Select shared components,"Consistent label/input association",Code inspection + build verified,done
+Material Issues,Issue modal customer select used inline select,H4,2,Replaced with Select component,"Consistent label association",Code inspection + build verified,done
+External Procurements,Modal form used inline form elements,H4,2,Replaced with Input and Select shared components,"Consistent label/input association",Code inspection + build verified,done
+Login,Password field label not associated with input,H10,2,Added htmlFor and id attributes,"Screen readers can associate label",Code inspection + build verified,done

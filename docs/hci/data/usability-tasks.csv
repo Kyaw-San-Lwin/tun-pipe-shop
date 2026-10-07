@@ -1,0 +1,2 @@
+participant,task,start_time,end_time,duration_seconds,success,error_count,error_types,recovery_seconds,help_required,notes
+,,,,,,,,,
