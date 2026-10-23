@@ -399,10 +399,11 @@ export async function getVoucherPaymentBreakdown(saleId) {
   const id = positiveId(saleId);
   if (!id) return null;
 
-  const [sale] = await pool.execute(
+  const [saleRows] = await pool.execute(
     "SELECT s.saleId, s.saleDate, s.totalAmount, s.previousOutstanding, s.amountDue, s.paymentAtVoucher, s.balanceAfter, s.status, s.customerId, c.customerName FROM sale s LEFT JOIN customer c ON c.customerId = s.customerId WHERE s.saleId = ?",
     [id],
   );
+  const sale = saleRows[0];
   if (!sale) return null;
 
   const [allocations] = await pool.execute(
