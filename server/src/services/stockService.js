@@ -1,4 +1,18 @@
+const QUANTITY_SCALE = 1000;
 
+function normalizeQuantity(value) {
+  return Math.round((value + Number.EPSILON) * QUANTITY_SCALE) / QUANTITY_SCALE;
+}
+
+function hasSupportedPrecision(value) {
+  return Math.abs(value - normalizeQuantity(value)) <= 1e-9;
+}
+
+function isValidPositiveQuantity(value, allowDecimal) {
+  return Number.isFinite(value) && value > 0 && (
+    allowDecimal ? hasSupportedPrecision(value) : Number.isInteger(value)
+  );
+}
 
 export const MOVEMENT_TYPES = [
   "Initial Stock",
@@ -89,20 +103,24 @@ export async function addStock(connection, addData) {
     movementType = "Purchase",
     reason,
     createdBy,
+    allowDecimal = false,
   } = addData;
 
   if (!validateMovementType(movementType)) {
     throw new Error(`Invalid movement type: ${movementType}`);
   }
 
-  const qty = Number(quantity);
-  if (!Number.isFinite(qty) || qty <= 0 || !Number.isInteger(qty)) {
-    throw new Error("Quantity must be a positive integer.");
+  const rawQuantity = Number(quantity);
+  if (!isValidPositiveQuantity(rawQuantity, allowDecimal)) {
+    throw new Error(allowDecimal
+      ? "Quantity must be positive and have at most three decimal places."
+      : "Quantity must be a positive integer.");
   }
+  const qty = normalizeQuantity(rawQuantity);
 
   const record = await getOrCreateInventoryRecord(connection, productId, productUnitId, warehouseId, createdBy);
 
-  const quantityAfter = Number(record.quantity) + qty;
+  const quantityAfter = normalizeQuantity(Number(record.quantity) + qty);
 
   await connection.execute(
     "UPDATE inventory SET quantity = ?, updatedBy = ? WHERE inventoryId = ?",
@@ -133,16 +151,20 @@ export async function deductStock(connection, deductData) {
     reason,
     createdBy,
     targetWarehouseId,
+    allowDecimal = false,
   } = deductData;
 
   if (!validateMovementType(movementType)) {
     throw new Error(`Invalid movement type: ${movementType}`);
   }
 
-  const requestedQty = Number(quantity);
-  if (!Number.isFinite(requestedQty) || requestedQty <= 0 || !Number.isInteger(requestedQty)) {
-    throw new Error("Quantity must be a positive integer.");
+  const rawQuantity = Number(quantity);
+  if (!isValidPositiveQuantity(rawQuantity, allowDecimal)) {
+    throw new Error(allowDecimal
+      ? "Quantity must be positive and have at most three decimal places."
+      : "Quantity must be a positive integer.");
   }
+  const requestedQty = normalizeQuantity(rawQuantity);
 
   let remaining = requestedQty;
   let totalAvailable = 0;
@@ -163,10 +185,10 @@ export async function deductStock(connection, deductData) {
       if (remaining <= 0) break;
       const available = Number(record.quantity);
       if (available <= 0) continue;
-      totalAvailable += available;
-      const deduct = Math.min(remaining, available);
-      const quantityAfter = available - deduct;
-      remaining -= deduct;
+      totalAvailable = normalizeQuantity(totalAvailable + available);
+      const deduct = normalizeQuantity(Math.min(remaining, available));
+      const quantityAfter = normalizeQuantity(available - deduct);
+      remaining = normalizeQuantity(remaining - deduct);
 
       await connection.execute(
         "UPDATE inventory SET quantity = ? WHERE inventoryId = ?",
@@ -202,10 +224,10 @@ export async function deductStock(connection, deductData) {
       if (remaining <= 0) break;
       const available = Number(record.quantity);
       if (available <= 0) continue;
-      totalAvailable += available;
-      const deduct = Math.min(remaining, available);
-      const quantityAfter = available - deduct;
-      remaining -= deduct;
+      totalAvailable = normalizeQuantity(totalAvailable + available);
+      const deduct = normalizeQuantity(Math.min(remaining, available));
+      const quantityAfter = normalizeQuantity(available - deduct);
+      remaining = normalizeQuantity(remaining - deduct);
 
       await connection.execute(
         "UPDATE inventory SET quantity = ? WHERE inventoryId = ?",
@@ -234,7 +256,7 @@ export async function deductStock(connection, deductData) {
     );
   }
 
-  return { movements, totalDeducted: requestedQty - remaining };
+  return { movements, totalDeducted: normalizeQuantity(requestedQty - remaining) };
 }
 
 export async function adjustStock(connection, adjustData) {
@@ -315,21 +337,47 @@ export async function transferStock(connection, transferData) {
     throw new Error("Quantity must be a positive integer.");
   }
 
-  const fromRecord = await findInventoryRecord(connection, productId, productUnitId, fromWarehouseId);
-  if (!fromRecord || Number(fromRecord.quantity) < transferQty) {
-    throw buildStockError(
-      `Insufficient stock in source warehouse. Requested: ${transferQty}, Available: ${fromRecord ? Number(fromRecord.quantity) : 0}`,
+  // Find missing rows without taking locks on rows that already exist. A
+  // no-op upsert takes a write lock on each existing row, which can invert the
+  // lock order when transfers have different sources and the same destination.
+  const warehouseIds = [fromWarehouseId, toWarehouseId].sort((a, b) => a - b);
+  const [existingRows] = await connection.execute(
+    `SELECT inventoryId, warehouseId FROM inventory
+      WHERE productId = ? AND productUnitId = ? AND warehouseId IN (?, ?)`,
+    [productId, productUnitId, ...warehouseIds],
+  );
+  const existingWarehouseIds = new Set(existingRows.map((row) => Number(row.warehouseId)));
+  for (const warehouseId of warehouseIds.filter((id) => !existingWarehouseIds.has(Number(id)))) {
+    await connection.execute(
+      `INSERT IGNORE INTO inventory (productId, warehouseId, productUnitId, quantity, reorderLevel, updatedBy)
+       VALUES (?, ?, ?, 0, 0, ?)
+      `,
+      [productId, warehouseId, productUnitId, createdBy || null],
     );
   }
 
-  await connection.execute(
-    `SELECT inventoryId FROM inventory
-      WHERE productId = ? AND productUnitId = ? AND warehouseId = ?
+  const [lockedRecords] = await connection.execute(
+    `SELECT inventoryId, productId, warehouseId, productUnitId, quantity, reorderLevel
+       FROM inventory
+      WHERE productId = ? AND productUnitId = ? AND warehouseId IN (?, ?)
+      ORDER BY warehouseId
       FOR UPDATE`,
-    [productId, productUnitId, fromWarehouseId],
+    [productId, productUnitId, ...warehouseIds],
   );
+  const fromRecord = lockedRecords.find((record) => Number(record.warehouseId) === Number(fromWarehouseId));
+  const toRecord = lockedRecords.find((record) => Number(record.warehouseId) === Number(toWarehouseId));
+  if (!fromRecord || !toRecord) {
+    throw buildStockError("Inventory records could not be locked for this transfer.");
+  }
+  const fromQuantity = Number(fromRecord.quantity);
+  const toQuantity = Number(toRecord.quantity);
+  if (fromQuantity < transferQty) {
+    throw buildStockError(
+      `Insufficient stock in source warehouse. Requested: ${transferQty}, Available: ${fromQuantity}`,
+    );
+  }
 
-  const quantityAfterFrom = Number(fromRecord.quantity) - transferQty;
+  const quantityAfterFrom = fromQuantity - transferQty;
 
   await connection.execute(
     "UPDATE inventory SET quantity = ?, updatedBy = ? WHERE inventoryId = ?",
@@ -348,9 +396,7 @@ export async function transferStock(connection, transferData) {
     createdBy,
   });
 
-  const toRecord = await getOrCreateInventoryRecord(connection, productId, productUnitId, toWarehouseId, createdBy);
-
-  const quantityAfterTo = Number(toRecord.quantity) + transferQty;
+  const quantityAfterTo = toQuantity + transferQty;
 
   await connection.execute(
     "UPDATE inventory SET quantity = ?, updatedBy = ? WHERE inventoryId = ?",

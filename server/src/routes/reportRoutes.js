@@ -18,10 +18,10 @@ import {
   warehouseStockReport,
   wholesaleSalesReport,
 } from "../controllers/reportController.js";
-import { authenticate } from "../middleware/authMiddleware.js";
+import { allowRoles, authenticate } from "../middleware/authMiddleware.js";
 
 const router = Router();
-router.use(authenticate);
+router.use(authenticate, allowRoles("Owner"));
 
 router.get("/sales", salesReport);
 router.get("/sales-summary", salesReport);

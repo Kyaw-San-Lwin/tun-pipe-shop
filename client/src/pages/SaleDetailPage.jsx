@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { apiRequest } from "../api/client";
 import {
@@ -9,11 +9,14 @@ import {
   formatCurrency, formatDate, formatSaleReference, computePaymentStatusFromBalance,
   computeDeliveryStatus, parseNumber, formatNumber, availabilityRows,
 } from "../utils/salesHelpers";
+import { checkoutIdempotencyKey, clearCheckoutIdempotencyKey } from "../utils/idempotency";
 
 const TABS = ["Overview", "Items", "Payments", "Deliveries", "Returns", "Fulfilment"];
 
 export default function SaleDetailPage() {
   const { id } = useParams();
+  const paymentKeyRef = useRef(null);
+  const returnKeyRef = useRef(null);
 
   const [sale, setSale] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -30,6 +33,7 @@ export default function SaleDetailPage() {
   const [cancelLoading, setCancelLoading] = useState(false);
   const [deliveryOpen, setDeliveryOpen] = useState(false);
   const [deliveryLoading, setDeliveryLoading] = useState(false);
+  const [deliveryError, setDeliveryError] = useState("");
   const [delivery, setDelivery] = useState({ deliveryAddress: "", vehicleType: "", deliverBy: "", deliveredQuantity: "", trackingNumber: "", carrier: "" });
   const [procurementOpen, setProcurementOpen] = useState(false);
   const [procurementItem, setProcurementItem] = useState(null);
@@ -39,6 +43,13 @@ export default function SaleDetailPage() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [fulfilment, setFulfilment] = useState(null);
   const [fulfilmentLoading, setFulfilmentLoading] = useState(false);
+  const [fulfilmentAllocations, setFulfilmentAllocations] = useState([]);
+  const [fulfilOpen, setFulfilOpen] = useState(false);
+  const [fulfilItem, setFulfilItem] = useState(null);
+  const [fulfilAllocations, setFulfilAllocations] = useState({});
+  const [fulfilLoading, setFulfilLoading] = useState(false);
+  const [fulfilError, setFulfilError] = useState("");
+  const [fulfilScreen, setFulfilScreen] = useState(false);
   const [returnOpen, setReturnOpen] = useState(false);
   const [returnItems, setReturnItems] = useState([]);
   const [returnReason, setReturnReason] = useState("");
@@ -118,12 +129,14 @@ export default function SaleDetailPage() {
     : "Paid";
   const deliveryStatus = computeDeliveryStatus(deliveries);
   const items = sale?.items || [];
+  const plannedDeliveryQuantity = items.reduce((sum, item) => sum + parseNumber(item.quantity), 0);
 
   async function cancelSale() {
     setCancelLoading(true);
     try {
-      const updated = await apiRequest(`/sales/${id}/cancel`, { method: "PATCH" });
-      setSale((updated && updated.sale) || updated);
+      await apiRequest(`/sales/${id}/cancel`, { method: "PATCH" });
+      setSale((current) => ({ ...current, status: "Cancelled" }));
+      setRefreshKey((previous) => previous + 1);
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -132,8 +145,30 @@ export default function SaleDetailPage() {
     }
   }
 
+  function openDelivery() {
+    setDelivery({
+      deliveryAddress: "",
+      vehicleType: "",
+      deliverBy: "",
+      deliveredQuantity: "",
+      trackingNumber: "",
+      carrier: "",
+    });
+    setDeliveryError("");
+    setDeliveryOpen(true);
+  }
+
   async function createDelivery() {
+    if (!delivery.deliveryAddress && !sale.shippingAddress) {
+      setDeliveryError("Delivery address is required.");
+      return;
+    }
+    if (!delivery.deliverBy) {
+      setDeliveryError("Please enter who will deliver this order.");
+      return;
+    }
     setDeliveryLoading(true);
+    setDeliveryError("");
     try {
       await apiRequest("/deliveries", {
         method: "POST",
@@ -171,16 +206,21 @@ export default function SaleDetailPage() {
     setPaymentLoading(true);
     setError("");
     try {
-      await apiRequest("/payments", {
-        method: "POST",
-        body: JSON.stringify({
+      const payload = {
           customerId: sale.customerId,
+          saleId: sale.saleId,
           amount,
           paymentMethod,
           referenceNo: paymentReference.trim() || null,
-          paymentDate: new Date().toISOString().slice(0, 19).replace('T', ' '),
-        }),
+      };
+      const paymentScope = `sale-payment-${sale.saleId}`;
+      const idempotencyKey = checkoutIdempotencyKey(paymentKeyRef, payload, paymentScope);
+      await apiRequest("/payments", {
+        method: "POST",
+        headers: { "Idempotency-Key": idempotencyKey },
+        body: JSON.stringify(payload),
       });
+      clearCheckoutIdempotencyKey(paymentKeyRef, paymentScope);
       setPaymentOpen(false);
       setRefreshKey((previous) => previous + 1);
       setMessage(`Payment of ${formatCurrency(amount)} recorded for ${sale.customerName || "the customer"}.`);
@@ -251,6 +291,7 @@ export default function SaleDetailPage() {
   async function loadFulfilment() {
     if (!sale?.items?.length) {
       setFulfilment({});
+      setFulfilmentAllocations([]);
       return;
     }
     setFulfilmentLoading(true);
@@ -263,10 +304,93 @@ export default function SaleDetailPage() {
         map[item.productId] = results[index];
       });
       setFulfilment(map);
+
+      const allocData = await apiRequest(`/sales/${id}/fulfilment`).catch(() => null);
+      if (allocData) setFulfilmentAllocations(allocData.allocations || []);
     } catch (requestError) {
       setError(requestError.message);
     } finally {
       setFulfilmentLoading(false);
+    }
+  }
+
+  function openFulfilDialog(item) {
+    const avail = fulfilment[item.productId];
+    const warehouses = availabilityRows(avail).filter(
+      (w) => !item.unit || w.unit === item.unit,
+    );
+    const ordered = parseNumber(item.quantity);
+    const alreadyFulfilled = parseNumber(item.fulfilledQuantity || 0);
+    const remaining = Math.max(0, ordered - alreadyFulfilled);
+
+    const allocations = {};
+    warehouses.forEach((w) => {
+      const existing = (fulfilmentAllocations || []).find(
+        (a) => a.saleItemId === item.saleItemId && Number(a.warehouseId) === Number(w.warehouseId),
+      );
+      allocations[w.warehouseId] = existing ? parseNumber(existing.quantity) : 0;
+    });
+
+    setFulfilItem({ ...item, remaining, warehouses, ordered, alreadyFulfilled });
+    setFulfilAllocations(allocations);
+    setFulfilScreen(false);
+    setFulfilError("");
+    setFulfilOpen(true);
+  }
+
+  function updateFulfilAllocation(warehouseId, value) {
+    const qty = Math.max(0, parseNumber(value) || 0);
+    setFulfilAllocations((prev) => ({ ...prev, [warehouseId]: qty }));
+  }
+
+  function totalAllocated() {
+    return Object.values(fulfilAllocations).reduce((sum, v) => sum + parseNumber(v), 0);
+  }
+
+  async function submitFulfilment() {
+    if (!fulfilItem) return;
+    const total = totalAllocated();
+    if (total <= 0) {
+      setFulfilError("Please enter a quantity to fulfil.");
+      return;
+    }
+    if (total > fulfilItem.remaining) {
+      setFulfilError(`Cannot fulfil more than the remaining ${formatNumber(fulfilItem.remaining)} pieces.`);
+      return;
+    }
+    setFulfilLoading(true);
+    setFulfilError("");
+    try {
+      const entries = Object.entries(fulfilAllocations).filter(([, v]) => parseNumber(v) > 0);
+      for (const [warehouseId, qty] of entries) {
+        const wh = fulfilItem.warehouses.find((w) => Number(w.warehouseId) === Number(warehouseId));
+        if (wh && parseNumber(qty) > parseNumber(wh.quantity)) {
+          setFulfilError(`${wh.warehouseName} has only ${formatNumber(wh.quantity)} pieces available.`);
+          setFulfilLoading(false);
+          return;
+        }
+
+        await apiRequest(`/sales/${id}/fulfilment/items`, {
+          method: "POST",
+          body: JSON.stringify({
+            saleItemId: fulfilItem.saleItemId,
+            productId: fulfilItem.productId,
+            productUnitId: fulfilItem.productUnitId,
+            warehouseId: Number(warehouseId),
+            quantity: parseNumber(qty),
+            includeScreen: fulfilScreen,
+            reason: `Fulfilment for ${printRef}`,
+          }),
+        });
+      }
+      setMessage(`${formatNumber(total)} ${fulfilItem.unit || "pieces"} fulfilled.`);
+      setFulfilOpen(false);
+      setRefreshKey((prev) => prev + 1);
+      await loadFulfilment();
+    } catch (requestError) {
+      setFulfilError(requestError.message);
+    } finally {
+      setFulfilLoading(false);
     }
   }
 
@@ -280,24 +404,27 @@ export default function SaleDetailPage() {
     setReturnLoading(true);
     setError("");
     try {
+      const returnPayload = {
+        saleId: sale.saleId,
+        reason: returnReason.trim() || null,
+        status: "Completed",
+        items: returnItems
+          .filter((item) => parseNumber(item.returnQty) > 0)
+          .map((item) => ({
+            productId: Number(item.productId),
+            productUnitId: item.productUnitId,
+            quantity: parseNumber(item.returnQty),
+            unitPrice: parseNumber(item.unitPrice),
+            subtotal: parseNumber(item.returnQty) * parseNumber(item.unitPrice),
+          })),
+      };
+      const returnKey = checkoutIdempotencyKey(returnKeyRef, returnPayload, "sales-return");
       const data = await apiRequest("/sales-returns", {
         method: "POST",
-        body: JSON.stringify({
-          saleId: sale.saleId,
-          returnDate: new Date().toISOString().slice(0, 19).replace('T', ' '),
-          reason: returnReason.trim() || null,
-          status: "Completed",
-          items: returnItems
-            .filter((item) => parseNumber(item.returnQty) > 0)
-            .map((item) => ({
-              productId: Number(item.productId),
-              productUnitId: item.productUnitId,
-              quantity: parseNumber(item.returnQty),
-              unitPrice: parseNumber(item.unitPrice),
-              subtotal: parseNumber(item.returnQty) * parseNumber(item.unitPrice),
-            })),
-        }),
+        headers: { "Idempotency-Key": returnKey },
+        body: JSON.stringify(returnPayload),
       });
+      clearCheckoutIdempotencyKey(returnKeyRef, "sales-return");
       setReturnOpen(false);
       setRefreshKey((previous) => previous + 1);
       setMessage(`Return #${data.returnId} created. Inventory restored.`);
@@ -358,11 +485,17 @@ export default function SaleDetailPage() {
               <div className="rounded-lg bg-slate-50 p-4">
                 <p className="text-sm text-slate-600">Status</p>
                 <StatusBadge status={sale.status} type="order" />
+                {sale.saleType === "Wholesale" && sale.fulfilmentStatus && (
+                  <div className="mt-2">
+                    <StatusBadge status={sale.fulfilmentStatus} type="fulfilment" />
+                  </div>
+                )}
               </div>
               <div className="rounded-lg bg-slate-50 p-4">
                 <p className="text-sm text-slate-600">Customer</p>
                 <p className="font-medium">{sale.customerName || sale.customer?.name || "Walk-in"}</p>
-                {sale.shippingAddress && <p className="text-sm text-slate-600">{sale.shippingAddress}</p>}
+                {sale.customerPhone && <p className="text-sm text-slate-600">{sale.customerPhone}</p>}
+                {(sale.customerAddress || sale.shippingAddress) && <p className="text-sm text-slate-600">{sale.customerAddress || sale.shippingAddress}</p>}
               </div>
               <div className="rounded-lg bg-slate-50 p-4">
                 <p className="text-sm text-slate-600">Totals</p>
@@ -384,7 +517,7 @@ export default function SaleDetailPage() {
               <div className="rounded-lg bg-slate-50 p-4 flex flex-col gap-2">
                 <Button variant="outline" size="sm" onClick={printVoucher}>Print Voucher</Button>
                 {sale.status === "Completed" && (
-                  <Button variant="outline" size="sm" onClick={() => setDeliveryOpen(true)}>
+                  <Button variant="outline" size="sm" onClick={openDelivery}>
                     New Delivery
                   </Button>
                 )}
@@ -438,10 +571,16 @@ export default function SaleDetailPage() {
                     <span className="text-blue-700 font-medium">Customer Balance After Voucher:</span>
                     <span className="float-right text-lg font-bold">{formatCurrency(voucherBreakdown.customerBalanceAfterVoucher)}</span>
                   </div>
-                  <div className="col-span-2 border-t border-blue-200 pt-2">
-                    <span className="text-blue-700 font-medium">Paid to Date:</span>
-                    <span className="float-right font-medium">{formatCurrency(voucherBreakdown.paidToDate)}</span>
-                  </div>
+               <div className="col-span-2 border-t border-blue-200 pt-2">
+                     <span className="text-blue-700 font-medium">Paid to Date:</span>
+                     <span className="float-right font-medium">{formatCurrency(voucherBreakdown.paidToDate)}</span>
+                   </div>
+                   <div className="col-span-2 border-t border-blue-200 pt-2">
+                     <span className="text-blue-700 font-medium">Payment Status:</span>
+                     <span className="float-right">
+                       <StatusBadge status={voucherBreakdown.paymentStatus || "UNPAID"} type="order" />
+                     </span>
+                   </div>
                   <div className="col-span-2">
                     <span className="text-blue-700 font-medium">Voucher Balance:</span>
                     <span className="float-right text-lg font-bold">{formatCurrency(voucherBreakdown.voucherBalance)}</span>
@@ -605,36 +744,55 @@ export default function SaleDetailPage() {
           <div className="space-y-6">
             {sale.items.map((item) => {
               const requested = parseNumber(item.quantity);
+              const alreadyFulfilled = parseNumber(item.fulfilledQuantity || 0);
+              const remaining = Math.max(0, requested - alreadyFulfilled);
               const avail = fulfilment[item.productId];
               const warehouses = availabilityRows(avail).filter(
                 (w) => !item.unit || w.unit === item.unit,
               );
-              const allocated = requested;
-              const remaining = Math.max(0, requested - allocated);
+              const itemAllocations = (fulfilmentAllocations || []).filter(
+                (a) => a.saleItemId === item.saleItemId,
+              );
               return (
                 <div key={item.saleItemId || item.productId} className="rounded-lg bg-slate-50 p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                     <span className="font-medium">{item.productName || `Product #${item.productId}`}</span>
-                    <span className="text-slate-600">{requested} {item.unit || "—"}</span>
+                    <span className="text-slate-600">{item.unit || "—"}</span>
                   </div>
                   <div className="mt-2 grid grid-cols-1 gap-1 text-sm sm:grid-cols-4">
-                    <div><span className="text-slate-600">Requested: </span><span className="font-medium">{formatNumber(requested)}</span></div>
-                    <div><span className="text-slate-600">Allocated: </span><span className="font-medium">{formatNumber(allocated)}</span></div>
+                    <div><span className="text-slate-600">Ordered: </span><span className="font-medium">{formatNumber(requested)}</span></div>
+                    <div><span className="text-slate-600">Fulfilled: </span><span className="font-medium">{formatNumber(alreadyFulfilled)}</span></div>
                     <div><span className="text-slate-600">Remaining: </span><span className={remaining > 0 ? "font-medium text-red-600" : "font-medium text-green-700"}>{formatNumber(remaining)}</span></div>
-                    <div><span className="text-slate-600">Current stock: </span><span className="font-medium">{formatNumber(warehouses.reduce((sum, w) => sum + parseNumber(w.quantity), 0))}</span></div>
+                    <div><span className="text-slate-600">Stock: </span><span className="font-medium">{formatNumber(warehouses.reduce((sum, w) => sum + parseNumber(w.quantity), 0))}</span></div>
                   </div>
                   {warehouses.length > 0 && (
                     <div className="mt-2 grid grid-cols-1 gap-1 text-xs text-slate-600 sm:grid-cols-2">
-                      {warehouses.map((w) => (
-                        <span key={w.warehouseId} className="flex items-center gap-2">
-                          <StatusBadge status={w.stockStatus} type="availability" />
-                          {w.warehouseName}: {formatNumber(w.quantity)} {w.unit}
-                        </span>
-                      ))}
+                      {warehouses.map((w) => {
+                        const alloc = itemAllocations.find((a) => Number(a.warehouseId) === Number(w.warehouseId));
+                        return (
+                          <span key={w.warehouseId} className="flex items-center gap-2">
+                            <StatusBadge status={w.stockStatus} type="availability" />
+                            {w.warehouseName}: {formatNumber(w.quantity)} {w.unit}
+                            {alloc ? <span className="text-blue-600"> (fulfilled: {formatNumber(alloc.quantity)})</span> : ""}
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
                   {warehouses.length === 0 && (
                     <p className="mt-2 text-xs text-slate-500">No stock recorded for this product.</p>
+                  )}
+                  {remaining > 0 && warehouses.length > 0 && (
+                    <div className="mt-3">
+                      <Button variant="primary" size="sm" onClick={() => openFulfilDialog(item)}>
+                        Fulfil {formatNumber(remaining)} {item.unit || "pieces"}
+                      </Button>
+                    </div>
+                  )}
+                  {remaining === 0 && (
+                    <div className="mt-3">
+                      <StatusBadge status="Fulfilled" type="fulfilment" />
+                    </div>
                   )}
                 </div>
               );
@@ -663,19 +821,22 @@ export default function SaleDetailPage() {
       {error && <Alert type="error" dismissible onDismiss={() => setError("")} className="mt-4">{error}</Alert>}
 
       <div className="mt-4 flex gap-1 overflow-x-auto rounded-xl bg-white shadow">
-        {TABS.map((tab) => (
-          <button
-            key={tab}
-             onClick={() => switchTab(tab)}
-            className={`px-4 py-2 text-sm font-medium whitespace-nowrap ${
-              activeTab === tab
-                ? "border-b-2 border-blue-600 text-blue-700"
-                : "text-slate-600 hover:bg-slate-50"
-            }`}
-          >
-            {tab}
-          </button>
-        ))}
+        {TABS.map((tab) => {
+          if (tab === "Fulfilment" && sale.saleType !== "Wholesale") return null;
+          return (
+            <button
+              key={tab}
+              onClick={() => switchTab(tab)}
+              className={`px-4 py-2 text-sm font-medium whitespace-nowrap ${
+                activeTab === tab
+                  ? "border-b-2 border-blue-600 text-blue-700"
+                  : "text-slate-600 hover:bg-slate-50"
+              }`}
+            >
+              {tab}
+            </button>
+          );
+        })}
       </div>
 
       <div className="mt-4 rounded-xl bg-white p-6 shadow min-h-[280px]">
@@ -698,49 +859,69 @@ export default function SaleDetailPage() {
         onClose={() => setDeliveryOpen(false)}
         title="New Delivery"
         size="md"
+        actions={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => setDeliveryOpen(false)} disabled={deliveryLoading}>Cancel</Button>
+            <Button variant="primary" size="sm" onClick={createDelivery} disabled={deliveryLoading}>
+              {deliveryLoading ? "Creating..." : "Create"}
+            </Button>
+          </>
+        }
       >
         <div className="space-y-3">
-           <Input
-             label="Delivery Address"
-             value={delivery.deliveryAddress || sale.shippingAddress || ""}
-             onChange={(event) => setDelivery((previous) => ({ ...previous, deliveryAddress: event.target.value }))}
-             placeholder="Where should this be delivered?"
-           />
-           <Input
-             label="Vehicle Type"
-             value={delivery.vehicleType}
-             onChange={(event) => setDelivery((previous) => ({ ...previous, vehicleType: event.target.value }))}
-             placeholder="e.g. Motorcycle, Truck"
-           />
-           <Input
-             label="Deliver By"
-             value={delivery.deliverBy}
-             onChange={(event) => setDelivery((previous) => ({ ...previous, deliverBy: event.target.value }))}
-             placeholder="Name of the delivery person"
-           />
-           <Input
-             label="Delivered Quantity"
-             type="number"
-             min={0}
-             value={delivery.deliveredQuantity}
-             onChange={(event) => setDelivery((previous) => ({ ...previous, deliveredQuantity: event.target.value }))}
-           />
-           <Input
-             label="Carrier"
-             value={delivery.carrier}
-             onChange={(event) => setDelivery((previous) => ({ ...previous, carrier: event.target.value }))}
-           />
-           <Input
-             label="Tracking Number"
-             value={delivery.trackingNumber}
-             onChange={(event) => setDelivery((previous) => ({ ...previous, trackingNumber: event.target.value }))}
-           />
-        </div>
-        <div className="mt-6 flex justify-end gap-2">
-          <Button variant="secondary" onClick={() => setDeliveryOpen(false)} disabled={deliveryLoading}>Cancel</Button>
-          <Button variant="primary" onClick={createDelivery} disabled={deliveryLoading}>
-            {deliveryLoading ? "Creating..." : "Create"}
-          </Button>
+          <div className="rounded-lg bg-slate-50 p-3 text-sm">
+            <p className="text-slate-600">Planned quantity</p>
+            <p className="font-medium">{formatNumber(plannedDeliveryQuantity)} {items[0]?.unit || "units"}</p>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Input
+              label="Delivery Address"
+              value={delivery.deliveryAddress || sale.shippingAddress || ""}
+              onChange={(event) => setDelivery((previous) => ({ ...previous, deliveryAddress: event.target.value }))}
+              placeholder="Where should this be delivered?"
+              containerClassName="mb-0 sm:mb-0"
+            />
+            <Input
+              label="Vehicle Type"
+              value={delivery.vehicleType}
+              onChange={(event) => setDelivery((previous) => ({ ...previous, vehicleType: event.target.value }))}
+              placeholder="e.g. Motorcycle, Truck"
+              containerClassName="mb-0 sm:mb-0"
+            />
+          </div>
+          <Input
+            label="Deliver By"
+            value={delivery.deliverBy}
+            onChange={(event) => setDelivery((previous) => ({ ...previous, deliverBy: event.target.value }))}
+            placeholder="Name of the delivery person"
+            containerClassName="mb-0"
+          />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Input
+              label="Delivered Quantity"
+              type="number"
+              min={0}
+              value={delivery.deliveredQuantity}
+              onChange={(event) => setDelivery((previous) => ({ ...previous, deliveredQuantity: event.target.value }))}
+              containerClassName="mb-0"
+              helperText={`Planned: ${formatNumber(plannedDeliveryQuantity)}`}
+            />
+            <Input
+              label="Carrier"
+              value={delivery.carrier}
+              onChange={(event) => setDelivery((previous) => ({ ...previous, carrier: event.target.value }))}
+              containerClassName="mb-0 sm:mb-0"
+              placeholder="Carrier name"
+            />
+          </div>
+          <Input
+            label="Tracking Number"
+            value={delivery.trackingNumber}
+            onChange={(event) => setDelivery((previous) => ({ ...previous, trackingNumber: event.target.value }))}
+            placeholder="Tracking number (optional)"
+            containerClassName="mb-0"
+          />
+          {deliveryError && <p className="text-sm text-red-600">{deliveryError}</p>}
         </div>
       </Modal>
 
@@ -749,6 +930,14 @@ export default function SaleDetailPage() {
         onClose={() => setProcurementOpen(false)}
         title={procurementItem ? `Procure: ${procurementItem.productName}` : "Procure Stock"}
         size="sm"
+        actions={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => setProcurementOpen(false)} disabled={procurementLoading}>Cancel</Button>
+            <Button variant="primary" size="sm" onClick={submitProcurement} disabled={procurementLoading || !procurementQuantity || procurementQuantity <= 0}>
+              {procurementLoading ? "Procuring..." : "Procure"}
+            </Button>
+          </>
+        }
       >
         <div className="space-y-3">
           <p className="text-sm text-slate-600">Quantity to procure for this line item:</p>
@@ -757,13 +946,8 @@ export default function SaleDetailPage() {
             min={1}
             value={procurementQuantity}
             onChange={(event) => setProcurementQuantity(parseNumber(event.target.value) || 0)}
+            containerClassName="mb-0"
           />
-        </div>
-        <div className="mt-6 flex justify-end gap-2">
-          <Button variant="secondary" onClick={() => setProcurementOpen(false)} disabled={procurementLoading}>Cancel</Button>
-          <Button variant="primary" onClick={submitProcurement} disabled={procurementLoading || !procurementQuantity || procurementQuantity <= 0}>
-            {procurementLoading ? "Procuring..." : "Procure"}
-          </Button>
         </div>
       </Modal>
 
@@ -772,6 +956,14 @@ export default function SaleDetailPage() {
         onClose={() => setReturnOpen(false)}
         title="Create Sales Return"
         size="3xl"
+        actions={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => setReturnOpen(false)} disabled={returnLoading}>Cancel</Button>
+            <Button variant="primary" size="sm" type="submit" disabled={returnLoading || returnItems.every((item) => !parseNumber(item.returnQty))} form="sales-return-form">
+              {returnLoading ? "Creating return..." : "Complete Return"}
+            </Button>
+          </>
+        }
       >
         <form id="sales-return-form" onSubmit={submitReturn} className="space-y-4">
           <div className="rounded-lg bg-slate-50 p-4">
@@ -849,12 +1041,6 @@ export default function SaleDetailPage() {
             </span>
           </div>
         </form>
-        <div className="mt-4 flex justify-end gap-2">
-          <Button variant="secondary" onClick={() => setReturnOpen(false)} disabled={returnLoading}>Cancel</Button>
-          <Button variant="primary" type="submit" disabled={returnLoading || returnItems.every((item) => !parseNumber(item.returnQty))} form="sales-return-form">
-            {returnLoading ? "Creating return..." : "Complete Return"}
-          </Button>
-        </div>
       </Modal>
 
       <Modal
@@ -862,6 +1048,14 @@ export default function SaleDetailPage() {
         onClose={() => setPaymentOpen(false)}
         title="Record Payment"
         size="md"
+        actions={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => setPaymentOpen(false)} disabled={paymentLoading}>Cancel</Button>
+            <Button variant="primary" size="sm" onClick={recordPayment} disabled={paymentLoading || !(parseNumber(paymentAmount) > 0)}>
+              {paymentLoading ? "Recording..." : "Record Payment"}
+            </Button>
+          </>
+        }
       >
         <div className="space-y-3">
           <Input label="Customer" value={sale.customerName || "—"} disabled containerClassName="mb-0" />
@@ -877,15 +1071,19 @@ export default function SaleDetailPage() {
             type="number"
             min={0}
             step="100"
+            max={outstanding !== null && outstanding >= 0 ? outstanding : ""}
             value={paymentAmount}
             onChange={(event) => setPaymentAmount(event.target.value)}
             placeholder="Enter amount"
+            error={outstanding !== null && parseNumber(paymentAmount) > outstanding ? "Cannot exceed outstanding balance" : ""}
+            helperText={outstanding !== null && parseNumber(paymentAmount) > outstanding ? `Outstanding: ${formatCurrency(outstanding)}` : ""}
           />
           <Input
             label="Reference"
             value={paymentReference}
             onChange={(event) => setPaymentReference(event.target.value)}
             placeholder="Payment reference (optional)"
+            containerClassName="mb-0"
           />
           <Select
             label="Method"
@@ -897,19 +1095,83 @@ export default function SaleDetailPage() {
             ]}
             value={paymentMethod}
             onChange={(event) => setPaymentMethod(event.target.value)}
+            containerClassName="mb-0"
           />
+          <div className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2 text-sm">
+            <span className="text-slate-600">Payment</span>
+            <span className="font-medium text-blue-700">
+              {paymentAmount ? formatCurrency(parseNumber(paymentAmount)) : "—"}
+            </span>
+          </div>
           {outstanding !== null && parseNumber(paymentAmount) > outstanding && (
             <p className="text-sm text-red-600">
               Payment amount cannot be greater than the outstanding balance of {formatCurrency(outstanding)}.
             </p>
           )}
         </div>
-        <div className="mt-6 flex justify-end gap-2">
-          <Button variant="secondary" onClick={() => setPaymentOpen(false)} disabled={paymentLoading}>Cancel</Button>
-          <Button variant="primary" onClick={recordPayment} disabled={paymentLoading || !(parseNumber(paymentAmount) > 0)}>
-            {paymentLoading ? "Recording..." : "Record Payment"}
-          </Button>
-        </div>
+      </Modal>
+
+      <Modal
+        isOpen={fulfilOpen}
+        onClose={() => { setFulfilOpen(false); setFulfilScreen(false); setFulfilError(""); }}
+        title="Fulfil Stock"
+        size="md"
+        actions={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => { setFulfilOpen(false); setFulfilScreen(false); setFulfilError(""); }} disabled={fulfilLoading}>Cancel</Button>
+            <Button variant="primary" size="sm" onClick={submitFulfilment} disabled={fulfilLoading || totalAllocated() <= 0}>
+              {fulfilLoading ? "Fulfilling..." : "Fulfil Stock"}
+            </Button>
+          </>
+        }
+      >
+        {fulfilItem && (
+          <div className="space-y-3">
+            <div className="rounded-lg bg-slate-50 p-3 text-sm">
+              <p className="font-medium">{fulfilItem.productName}</p>
+              <p className="text-slate-600">
+                Ordered: {formatNumber(fulfilItem.ordered)} · Already fulfilled: {formatNumber(fulfilItem.alreadyFulfilled)} · Remaining: {formatNumber(fulfilItem.remaining)}
+              </p>
+            </div>
+            <div className="space-y-2 max-h-48 overflow-y-auto">
+              {fulfilItem.warehouses.map((w) => (
+                <div key={w.warehouseId} className="flex flex-col gap-2 text-sm sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 flex-1 truncate">
+                    <span className="font-medium">{w.warehouseName}</span>
+                    <span className="ml-2 text-slate-500">({formatNumber(w.quantity)} available)</span>
+                  </div>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={Math.min(parseNumber(w.quantity), fulfilItem.remaining)}
+                    value={fulfilAllocations[w.warehouseId] || 0}
+                    onChange={(event) => updateFulfilAllocation(w.warehouseId, event.target.value)}
+                    containerClassName="mb-0 w-full sm:w-28"
+                  />
+                </div>
+              ))}
+            </div>
+            <div className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2 text-sm">
+              <span className="text-slate-600">Total to fulfil</span>
+              <span className="font-bold">
+                {formatNumber(totalAllocated())} / {formatNumber(fulfilItem.remaining)}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 text-sm">
+              <input
+                id="fulfilScreen"
+                type="checkbox"
+                checked={fulfilScreen}
+                onChange={(event) => setFulfilScreen(event.target.checked)}
+                className="h-4 w-4 cursor-pointer rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              <label htmlFor="fulfilScreen" className="cursor-pointer text-slate-700">
+                Include wire mesh screen
+              </label>
+            </div>
+            {fulfilError && <p className="text-sm text-red-600">{fulfilError}</p>}
+          </div>
+        )}
       </Modal>
     </section>
   );

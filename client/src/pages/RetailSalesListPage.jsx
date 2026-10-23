@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiRequest } from "../api/client";
 import {
-  Button, Alert, LoadingState, EmptyState, Input, Select, StatusBadge, PageHeader,
+  Button, Alert, LoadingState, EmptyState, Input, Select, StatusBadge, PageHeader, Pagination,
 } from "../components";
 import { computePaymentStatusFromBalance, formatCurrency, formatDate, formatSaleReference, parseNumber } from "../utils/salesHelpers";
 
@@ -14,6 +14,9 @@ export default function RetailSalesListPage() {
   const [message, setMessage] = useState("");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const [pagination, setPagination] = useState({ currentPage: 1, totalPages: 1, totalItems: 0, pageSize: 25 });
 
   const statusOptions = [
     { value: "Completed", label: "Completed" },
@@ -27,6 +30,8 @@ export default function RetailSalesListPage() {
     try {
       const params = new URLSearchParams();
       params.set("saleType", "Retail");
+      params.set("page", String(page));
+      params.set("pageSize", String(pageSize));
       if (statusFilter) params.set("status", statusFilter);
       if (search) params.set("search", search);
       const [salesData, balancesData] = await Promise.all([
@@ -34,6 +39,7 @@ export default function RetailSalesListPage() {
         apiRequest("/reports/outstanding-balances"),
       ]);
       setSales(salesData.sales || []);
+      setPagination(salesData.pagination);
       const map = {};
       (balancesData.customers || []).forEach((c) => { map[c.customerId] = parseNumber(c.outstandingBalance); });
       setOutstandingByCustomer(map);
@@ -48,14 +54,16 @@ export default function RetailSalesListPage() {
     let active = true;
     const params = new URLSearchParams();
     params.set("saleType", "Retail");
+    params.set("page", String(page));
+    params.set("pageSize", String(pageSize));
     if (statusFilter) params.set("status", statusFilter);
     if (search) params.set("search", search);
     apiRequest(`/sales?${params.toString()}`)
-      .then((data) => { if (active) setSales(data.sales || []); })
+      .then((data) => { if (active) { setSales(data.sales || []); setPagination(data.pagination); } })
       .catch((requestError) => { if (active) setError(requestError.message); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [statusFilter, search]);
+  }, [statusFilter, search, page, pageSize]);
 
   useEffect(() => {
     let active = true;
@@ -126,13 +134,13 @@ export default function RetailSalesListPage() {
       <div className="mt-6 grid gap-3 rounded-xl bg-white p-4 shadow md:grid-cols-3">
         <Input
           value={search}
-          onChange={(event) => setSearch(event.target.value)}
+          onChange={(event) => { setPage(1); setSearch(event.target.value); }}
           placeholder="Search customer or reference"
           containerClassName="mb-0"
         />
         <Select
           value={statusFilter}
-          onChange={(event) => setStatusFilter(event.target.value)}
+          onChange={(event) => { setPage(1); setStatusFilter(event.target.value); }}
           options={statusOptions}
           placeholder="All statuses"
           containerClassName="mb-0"
@@ -168,6 +176,8 @@ export default function RetailSalesListPage() {
           </table>
         )}
       </div>
+
+      <Pagination currentPage={pagination.currentPage} totalPages={pagination.totalPages} totalItems={pagination.totalItems} pageSize={pagination.pageSize} onPageChange={setPage} onPageSizeChange={(size) => { setPageSize(size); setPage(1); }} className="mt-4 rounded-xl bg-white shadow" />
     </section>
   );
 }

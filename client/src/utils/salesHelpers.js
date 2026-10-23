@@ -15,7 +15,7 @@ export function formatCurrency(value) {
   return `${Number(value || 0).toLocaleString("en-MM")} ${CURRENCY_CODE}`;
 }
 
-export function formatNumber(value, decimals = 0) {
+export function formatNumber(value, decimals = 3) {
   return Number(value || 0).toLocaleString("en-MM", {
     minimumFractionDigits: 0,
     maximumFractionDigits: decimals,
@@ -29,7 +29,7 @@ export function formatDate(
   if (!dateString) return "—";
   const date = new Date(dateString);
   if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleDateString("en-MM", options);
+  return date.toLocaleDateString("en-MM", { ...options, timeZone: "Asia/Yangon" });
 }
 
 export function formatDateTime(dateString) {
@@ -42,6 +42,7 @@ export function formatDateTime(dateString) {
     year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
+    timeZone: "Asia/Yangon",
   });
 }
 
@@ -62,7 +63,7 @@ export function getDefaultSalesUnit(productUnits) {
 }
 
 export function resolveUnitPrice(rules, unit, saleType, customerId) {
-  if (!Array.isArray(rules) || rules.length === 0) return "";
+  if (!Array.isArray(rules) || rules.length === 0 || !unit || typeof unit !== "object") return "";
   const active = rules.filter(
     (r) => (r.salesUnit === unit || String(r.productUnitId) === String(unit.productUnitId)) && (r.status === "Active" || !r.status),
   );
@@ -241,3 +242,13 @@ export const SALE_TERM_MAP = {
   Wholesale: "Wholesale Order",
   Retail: "Retail Sale",
 };
+
+export function getMyanmarDateISO(date = new Date()) {
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Yangon",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  return formatter.format(date);
+}

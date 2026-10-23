@@ -36,7 +36,9 @@ export async function apiRequest(path, options = {}) {
   }
 
   if (!response.ok) {
-    if ((response.status === 401 || response.status === 403) && path !== "/auth/login") {
+    // Only 401 means this session is no longer authenticated. A 403 may be a
+    // valid signed-in user's permission denial and must not discard their token.
+    if (response.status === 401 && path !== "/auth/login") {
       localStorage.removeItem("authToken");
       localStorage.removeItem("authUser");
       window.dispatchEvent(new CustomEvent("auth:expired"));

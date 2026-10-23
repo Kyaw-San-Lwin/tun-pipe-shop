@@ -7,7 +7,6 @@ export function validateCustomer(data) {
   if (!data.customerName?.trim()) return "Customer name is required.";
   if (!data.phone?.trim()) return "Phone number is required.";
   if (data.customerType && !validCustomerTypes.includes(data.customerType)) return "Customer type must be Retail or Wholesale.";
-  if (data.creditLimit !== undefined && data.creditLimit !== null && data.creditLimit !== "" && Number(data.creditLimit) < 0) return "Credit limit cannot be negative.";
   if (data.status && !validStatuses.includes(data.status)) return "Status must be Active or Inactive.";
   return null;
 }
@@ -33,8 +32,14 @@ export async function listCustomers(req, res, next) {
     }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const [customers] = await pool.execute(
-      `SELECT customerId, customerName, phone, deliveryAddress, customerType, creditLimit, status, createdAt, updatedAt, updatedBy
-       FROM customer ${where} ORDER BY customerName`,
+      `SELECT customerId, customerName, phone, deliveryAddress, customerType, status, createdAt, updatedAt, updatedBy
+       FROM (
+         SELECT customerId, customerName, phone, deliveryAddress, customerType, status, createdAt, updatedAt, updatedBy,
+                ROW_NUMBER() OVER (PARTITION BY phone ORDER BY customerId) AS rn
+         FROM customer ${where}
+       ) ranked
+       WHERE rn = 1
+       ORDER BY customerName`,
       values,
     );
     return res.json({ customers });
@@ -46,7 +51,7 @@ export async function listCustomers(req, res, next) {
 export async function getCustomer(req, res, next) {
   try {
     const [customers] = await pool.execute(
-      "SELECT customerId, customerName, phone, deliveryAddress, customerType, creditLimit, status, createdAt, updatedAt, updatedBy FROM customer WHERE customerId = ?",
+      "SELECT customerId, customerName, phone, deliveryAddress, customerType, status, createdAt, updatedAt, updatedBy FROM customer WHERE customerId = ?",
       [req.params.id],
     );
     if (!customers[0]) return res.status(404).json({ message: "Customer not found." });
@@ -59,17 +64,17 @@ export async function getCustomer(req, res, next) {
 export async function createCustomer(req, res, next) {
   const connection = await pool.getConnection();
   try {
-    const { customerName, phone, deliveryAddress = null, customerType = "Retail", creditLimit = null, status = "Active" } = req.body;
-    const errorMessage = validateCustomer({ customerName, phone, deliveryAddress, customerType, creditLimit, status });
+    const { customerName, phone, deliveryAddress = null, customerType = "Retail", status = "Active" } = req.body;
+    const errorMessage = validateCustomer({ customerName, phone, deliveryAddress, customerType, status });
     if (errorMessage) return res.status(400).json({ message: errorMessage });
     await connection.beginTransaction();
     const [result] = await connection.execute(
-      "INSERT INTO customer (customerName, phone, deliveryAddress, customerType, creditLimit, status, updatedBy) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      [customerName.trim(), phone.trim(), deliveryAddress?.trim() || null, customerType, creditLimit !== null && creditLimit !== "" ? Number(creditLimit) : null, status, req.user.userId],
+      "INSERT INTO customer (customerName, phone, deliveryAddress, customerType, status, updatedBy) VALUES (?, ?, ?, ?, ?, ?)",
+      [customerName.trim(), phone.trim(), deliveryAddress?.trim() || null, customerType, status, req.user.userId],
     );
     await connection.commit();
     const [customers] = await connection.execute(
-      "SELECT customerId, customerName, phone, deliveryAddress, customerType, creditLimit, status, createdAt, updatedAt, updatedBy FROM customer WHERE customerId = ?",
+      "SELECT customerId, customerName, phone, deliveryAddress, customerType, status, createdAt, updatedAt, updatedBy FROM customer WHERE customerId = ?",
       [result.insertId],
     );
     return res.status(201).json({ customer: customers[0] });
@@ -84,18 +89,18 @@ export async function createCustomer(req, res, next) {
 export async function updateCustomer(req, res, next) {
   const connection = await pool.getConnection();
   try {
-    const { customerName, phone, deliveryAddress = null, customerType = "Retail", creditLimit = null, status = "Active" } = req.body;
-    const errorMessage = validateCustomer({ customerName, phone, deliveryAddress, customerType, creditLimit, status });
+    const { customerName, phone, deliveryAddress = null, customerType = "Retail", status = "Active" } = req.body;
+    const errorMessage = validateCustomer({ customerName, phone, deliveryAddress, customerType, status });
     if (errorMessage) return res.status(400).json({ message: errorMessage });
     await connection.beginTransaction();
     const [result] = await connection.execute(
-      "UPDATE customer SET customerName = ?, phone = ?, deliveryAddress = ?, customerType = ?, creditLimit = ?, status = ?, updatedBy = ? WHERE customerId = ?",
-      [customerName.trim(), phone.trim(), deliveryAddress?.trim() || null, customerType, creditLimit !== null && creditLimit !== "" ? Number(creditLimit) : null, status, req.user.userId, req.params.id],
+      "UPDATE customer SET customerName = ?, phone = ?, deliveryAddress = ?, customerType = ?, status = ?, updatedBy = ? WHERE customerId = ?",
+      [customerName.trim(), phone.trim(), deliveryAddress?.trim() || null, customerType, status, req.user.userId, req.params.id],
     );
     if (!result.affectedRows) return res.status(404).json({ message: "Customer not found." });
     await connection.commit();
     const [customers] = await connection.execute(
-      "SELECT customerId, customerName, phone, deliveryAddress, customerType, creditLimit, status, createdAt, updatedAt, updatedBy FROM customer WHERE customerId = ?",
+      "SELECT customerId, customerName, phone, deliveryAddress, customerType, status, createdAt, updatedAt, updatedBy FROM customer WHERE customerId = ?",
       [req.params.id],
     );
     return res.json({ customer: customers[0] });

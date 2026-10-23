@@ -12,6 +12,7 @@ import customerRoutes from "./routes/customerRoutes.js";
 import customerAccountRoutes from "./routes/customerAccountRoutes.js";
 import supplierRoutes from "./routes/supplierRoutes.js";
 import saleRoutes from "./routes/saleRoutes.js";
+import fulfilmentRoutes from "./routes/fulfilmentRoutes.js";
 import goodsReceiptRoutes from "./routes/goodsReceiptRoutes.js";
 import paymentRoutes from "./routes/paymentRoutes.js";
 import salesReturnRoutes from "./routes/salesReturnRoutes.js";
@@ -31,6 +32,17 @@ app.use(cors({ origin: process.env.CLIENT_ORIGIN || "http://localhost:5173" }));
 app.use(morgan("dev"));
 app.use(express.json());
 
+app.use((req, res, next) => {
+  const originalSend = res.send;
+  res.send = function (body) {
+    if (res.statusCode === 401 || res.statusCode === 403) {
+      console.error(`[RESPONSE] ${res.statusCode} ${req.method} ${req.originalUrl}`);
+    }
+    return originalSend.call(this, body);
+  };
+  next();
+});
+
 app.get("/api/health", (req, res) => {
   res.json({ message: "Tun Pipe Shop API is running" });
 });
@@ -46,6 +58,7 @@ app.use("/api/customers", customerRoutes);
 app.use("/api/customers", customerAccountRoutes);
 app.use("/api/suppliers", supplierRoutes);
 app.use("/api/sales", saleRoutes);
+app.use("/api/sales", fulfilmentRoutes);
 app.use("/api/goods-receipts", goodsReceiptRoutes);
 app.use("/api/payments", paymentRoutes);
 app.use("/api/sales-returns", salesReturnRoutes);

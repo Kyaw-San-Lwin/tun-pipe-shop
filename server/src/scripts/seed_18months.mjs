@@ -9,6 +9,7 @@ const pool = mysql.createPool({
   user: process.env.DB_USER || "root",
   password: process.env.DB_PASSWORD || "",
   database: process.env.DB_NAME || "tun_pipe_shop",
+  timezone: "+00:00",
   multipleStatements: true,
 });
 
@@ -49,7 +50,7 @@ const PRICING = {
 };
 
 const WAREHOUSES = [17001, 17002, 17003, 17004, 17005, 17006, 17007, 17008, 17009, 17010];
-const WHOLESALE_CUSTOMERS = [1, 2, 3, 4, 5, 6, 7, 8, 11001, 11002, 11003, 11004, 11005, 11006, 11007, 11008];
+const WHOLESALE_CUSTOMERS = [1, 2, 3, 4, 5, 6, 7, 8];
 const RETAIL_CUSTOMER = [900, 11900, 11901];
 const SUPPLIERS = [1, 2, 3, 4, 5, 12001, 12002, 12003, 12004, 12005];
 const USERS = [1, 2, 10001, 10003];
@@ -125,10 +126,10 @@ async function run() {
 
     const salesByDate = [];
 
-    for (let month = 4; month <= 9; month++) {
+    for (let month = 4; month <= 12; month++) {
       await generateMonthData(connection, 2025, month);
     }
-    for (let month = 1; month <= 12; month++) {
+    for (let month = 1; month <= 9; month++) {
       await generateMonthData(connection, 2026, month);
     }
 

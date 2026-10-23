@@ -883,6 +883,9 @@ describe("transferStock", () => {
         if (sql.includes("INSERT INTO inventory_movement")) {
           return [{ insertId: calls.length }];
         }
+        if (sql.includes("INSERT INTO inventory (productId, warehouseId, productUnitId")) {
+          return [{ affectedRows: 0 }];
+        }
         if (sql.includes("UPDATE inventory SET quantity")) {
           return [{ affectedRows: 1 }];
         }
@@ -900,6 +903,9 @@ describe("transferStock", () => {
         }
         if (sql.includes("SELECT i.inventoryId, i.quantity") && sql.includes("FOR UPDATE")) {
           return [[fromRecord]];
+        }
+        if (sql.includes("SELECT inventoryId, productId, warehouseId, productUnitId, quantity, reorderLevel") && sql.includes("FOR UPDATE")) {
+          return [[fromRecord, toRecord]];
         }
         return [[]];
       },
@@ -1024,6 +1030,28 @@ describe("transferStock", () => {
     const moveTypes = movementCalls.map((c) => c.params[6]);
     assert.ok(moveTypes.includes("Transfer Out"));
     assert.ok(moveTypes.includes("Transfer In"));
+  });
+
+  it("creates and locks transfer rows in a stable warehouse order before updating either quantity", async () => {
+    const conn = makeTransferMock();
+    await transferStock(conn, {
+      productId: 1,
+      productUnitId: 1,
+      fromWarehouseId: 10,
+      toWarehouseId: 20,
+      quantity: 5,
+      reason: "lock-order test",
+      createdBy: 1,
+    });
+    const calls = conn.getCalls();
+    const rowInsertCalls = calls.filter((call) => call.sql.includes("INSERT IGNORE INTO inventory (productId, warehouseId, productUnitId"));
+    const lockIndex = calls.findIndex((call) => call.sql.includes("ORDER BY warehouseId") && call.sql.includes("FOR UPDATE"));
+    const firstUpdateIndex = calls.findIndex((call) => call.sql.includes("UPDATE inventory SET quantity"));
+    assert.deepStrictEqual(rowInsertCalls.map((call) => call.params[1]), [10, 20]);
+    assert.ok(rowInsertCalls.every((call) => call.sql.includes("INSERT IGNORE")));
+    assert.ok(!calls.some((call) => call.sql.includes("ON DUPLICATE KEY UPDATE")));
+    assert.ok(lockIndex > calls.indexOf(rowInsertCalls[1]));
+    assert.ok(firstUpdateIndex > lockIndex);
   });
 });
 

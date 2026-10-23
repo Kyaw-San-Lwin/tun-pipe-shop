@@ -1,5 +1,6 @@
 import pool from "../config/db.js";
 import { addStock } from "../services/stockService.js";
+import { hashLogicalRequest, isValidIdempotencyKey } from "../utils/idempotency.js";
 
 const validStatuses = ["Received", "Allocated", "Cancelled"];
 
@@ -165,17 +166,52 @@ export async function createReceiptAllocation(req, res, next) {
     if (!Number.isFinite(quantity) || quantity <= 0) return res.status(400).json({ message: "Quantity must be greater than zero." });
     if (!data.destinationType?.trim()) return res.status(400).json({ message: "A destination type is required." });
 
+    await connection.beginTransaction();
     const [receivers] = await connection.execute(
-      "SELECT productId, productUnitId FROM goods_receipt WHERE receiptId = ? FOR UPDATE",
+      "SELECT receiptId, productId, productUnitId, quantity, status FROM goods_receipt WHERE receiptId = ? FOR UPDATE",
       [receiptId],
     );
-    if (!receivers[0]) return res.status(404).json({ message: "Goods receipt not found." });
+    if (!receivers[0]) {
+      await connection.rollback();
+      return res.status(404).json({ message: "Goods receipt not found." });
+    }
     const receipt = receivers[0];
-
+    const key = req.get("Idempotency-Key");
+    if (!isValidIdempotencyKey(key)) {
+      await connection.rollback();
+      return res.status(400).json({ message: "A valid Idempotency-Key header is required." });
+    }
+    const requestHash = hashLogicalRequest({ receiptId, ...data });
+    const [[previous]] = await connection.execute(
+      "SELECT allocationId, productId, destinationType, quantity, requestHash FROM receipt_allocation WHERE receiptId = ? AND requestKey = ? FOR UPDATE",
+      [receiptId, key],
+    );
+    if (previous) {
+      await connection.rollback();
+      if (previous.requestHash !== requestHash) {
+        return res.status(409).json({ message: "This Idempotency-Key was already used with a different receipt allocation." });
+      }
+      res.set("Idempotency-Replayed", "true");
+      return res.status(201).json({ allocationId: previous.allocationId, receiptId, productId: previous.productId, destinationType: previous.destinationType, quantity: Number(previous.quantity) });
+    }
+    if (receipt.status !== "Received") {
+      await connection.rollback();
+      return res.status(400).json({ message: "Only receipts in Received status can be allocated." });
+    }
     const productId = Number(data.productId);
-    if (productId !== Number(receipt.productId)) return res.status(400).json({ message: "Product does not match the receipt." });
-
-    await connection.beginTransaction();
+    if (productId !== Number(receipt.productId)) {
+      await connection.rollback();
+      return res.status(400).json({ message: "Product does not match the receipt." });
+    }
+    const [[allocated]] = await connection.execute(
+      "SELECT COALESCE(SUM(quantity), 0) AS allocated FROM receipt_allocation WHERE receiptId = ?",
+      [receiptId],
+    );
+    const remaining = Number(receipt.quantity) - Number(allocated.allocated);
+    if (quantity > remaining) {
+      await connection.rollback();
+      return res.status(400).json({ message: "Allocation quantity exceeds the remaining receipt quantity." });
+    }
 
     if (data.destinationType === "Warehouse" || data.destinationType === "WAREHOUSE") {
       if (!positiveId(data.warehouseId)) return res.status(400).json({ message: "A valid warehouse is required." });
@@ -221,15 +257,21 @@ export async function createReceiptAllocation(req, res, next) {
 
     const [result] = await connection.execute(
       `INSERT INTO receipt_allocation
-        (receiptId, productId, destinationType, warehouseId, customerId, quantity, allocatedDate, allocatedBy)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [receiptId, productId, data.destinationType, data.warehouseId || null, data.customerId || null, quantity, new Date().toISOString().slice(0, 19).replace('T', ' '), req.user.userId],
+        (receiptId, productId, destinationType, warehouseId, customerId, quantity, allocatedDate, allocatedBy, requestKey, requestHash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [receiptId, productId, data.destinationType, data.warehouseId || null, data.customerId || null, quantity, new Date().toISOString().slice(0, 19).replace('T', ' '), req.user.userId, key, requestHash],
     );
 
+    const fullyAllocated = quantity === remaining;
+    if (fullyAllocated) await connection.execute("UPDATE goods_receipt SET status = 'Allocated', updatedBy = ? WHERE receiptId = ?", [req.user.userId, receiptId]);
     await connection.commit();
     return res.status(201).json({ allocationId: result.insertId, receiptId, productId, destinationType: data.destinationType, quantity });
   } catch (error) {
     await connection.rollback();
+    if (["ER_LOCK_DEADLOCK", "ER_LOCK_WAIT_TIMEOUT"].includes(error.code)) {
+      error.statusCode = 503;
+      error.message = "The receipt allocation was rolled back because of database contention. Retry with the same Idempotency-Key.";
+    }
     return next(error);
   } finally {
     connection.release();

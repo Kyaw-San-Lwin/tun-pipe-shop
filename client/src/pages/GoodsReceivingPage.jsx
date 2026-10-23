@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api/client";
 import { Button, Modal, StatusBadge, Alert, LoadingState, EmptyState, Input, Select, PageHeader } from "../components";
+import { checkoutIdempotencyKey, clearCheckoutIdempotencyKey } from "../utils/idempotency";
 
 function GoodsReceiptModal({ onClose, onSave, products, suppliers, unitsByProduct }) {
   const [formData, setFormData] = useState({
@@ -255,6 +256,7 @@ function ReceiptDetailModal({ receipt, onClose, onAllocate }) {
 }
 
 export default function GoodsReceivingPage() {
+  const allocationKeyRef = useRef(null);
   const [receipts, setReceipts] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
   const [products, setProducts] = useState([]);
@@ -344,10 +346,14 @@ export default function GoodsReceivingPage() {
 
   async function saveAllocation(allocationData) {
     try {
+      const allocationScope = `receipt-allocation-${allocationData.receiptId}`;
+      const idempotencyKey = checkoutIdempotencyKey(allocationKeyRef, allocationData, allocationScope);
       await apiRequest(`/goods-receipts/${allocationData.receiptId}/allocate`, {
         method: "POST",
+        headers: { "Idempotency-Key": idempotencyKey },
         body: JSON.stringify(allocationData),
       });
+      clearCheckoutIdempotencyKey(allocationKeyRef, allocationScope);
       setMessage("Goods allocated to warehouse.");
       setModalMode(null);
       setSelectedReceipt(null);

@@ -1,6 +1,7 @@
 import pool from "../config/db.js";
 import { AGG_JOIN, AGG_STOCK_STATUS } from "../utils/inventorySql.js";
 import { getAllOutstandingBalances } from "../services/customerAccountService.js";
+import { getMyanmarTodayRange, getMyanmarDateISO, getMyanmarWeekStart, getMyanmarMonthStart } from "../utils/dateUtils.js";
 
 export async function getSummary(req, res, next) {
   try {
@@ -23,35 +24,58 @@ export async function getSummary(req, res, next) {
         ORDER BY w.warehouseName`,
     );
 
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    const todayIso = todayStart.toISOString().split("T")[0];
+    const { start: todayStart, end: todayEnd } = getMyanmarTodayRange();
+    const todayDate = getMyanmarDateISO();
 
-    const weekStart = new Date();
-    weekStart.setDate(weekStart.getDate() - weekStart.getDay());
-    weekStart.setHours(0, 0, 0, 0);
-
-    const monthStart = new Date();
-    monthStart.setDate(1);
-    monthStart.setHours(0, 0, 0, 0);
-
-    const [[todaySales]] = await pool.execute(
-      "SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE DATE(saleDate) = ? AND status = 'Completed'",
-      [todayIso],
+     const [[todaySales]] = await pool.execute(
+      "SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND saleDate < ? AND status = 'Completed'",
+      [todayStart, todayEnd],
     );
+    const [[todayRetailSales]] = await pool.execute(
+      "SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND saleDate < ? AND saleType = 'Retail' AND status = 'Completed'",
+      [todayStart, todayEnd],
+    );
+    const [[todayWholesaleSales]] = await pool.execute(
+      "SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND saleDate < ? AND saleType = 'Wholesale' AND status = 'Completed'",
+      [todayStart, todayEnd],
+    );
+
+    const weekStart = getMyanmarWeekStart();
     const [[weekSales]] = await pool.execute(
       "SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND status = 'Completed'",
-      [weekStart.toISOString()],
+      [weekStart],
     );
+    const monthStart = getMyanmarMonthStart();
     const [[monthSales]] = await pool.execute(
       "SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND status = 'Completed'",
-      [monthStart.toISOString()],
+      [monthStart],
     );
     const [[retailSales]] = await pool.execute(
       "SELECT COALESCE(SUM(totalAmount), 0) AS total FROM sale WHERE saleType = 'Retail' AND status = 'Completed'",
     );
     const [[wholesaleSales]] = await pool.execute(
       "SELECT COALESCE(SUM(totalAmount), 0) AS total FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed'",
+    );
+
+    const [[todayPayments]] = await pool.execute(
+      "SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count FROM payment WHERE paymentDate >= ? AND paymentDate < ? AND status = 'Completed'",
+      [todayStart, todayEnd],
+    );
+    const [[todayOrders]] = await pool.execute(
+      "SELECT COUNT(*) AS count FROM sale WHERE saleDate >= ? AND saleDate < ? AND saleType = 'Wholesale'",
+      [todayStart, todayEnd],
+    );
+    const [[todayDeliveries]] = await pool.execute(
+      "SELECT COUNT(*) AS count FROM delivery WHERE deliveryDate >= ? AND deliveryDate < ? AND status = 'Delivered'",
+      [todayStart, todayEnd],
+    );
+    const [[todayReturns]] = await pool.execute(
+      "SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sales_return WHERE returnDate >= ? AND returnDate < ? AND status = 'Completed'",
+      [todayStart, todayEnd],
+    );
+    const [[todayGoodsReceived]] = await pool.execute(
+      "SELECT COUNT(*) AS count FROM goods_receipt WHERE receivedDate >= ? AND receivedDate < ? AND status IN ('Received', 'Allocated')",
+      [todayStart, todayEnd],
     );
 
     const [[totalPayments]] = await pool.execute(
@@ -87,39 +111,51 @@ export async function getSummary(req, res, next) {
         `SELECT COALESCE(SUM(outstandingBalance), 0) AS outstanding FROM (SELECT c.customerId, COALESCE(sales.totalSales, 0) AS totalSales, COALESCE(payments.totalPayments, 0) AS totalPayments, COALESCE(returns.totalReturns, 0) AS totalReturns, (COALESCE(sales.totalSales, 0) - COALESCE(payments.totalPayments, 0) - COALESCE(returns.totalReturns, 0)) AS outstandingBalance FROM customer c LEFT JOIN (SELECT customerId, COALESCE(SUM(totalAmount), 0) AS totalSales FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed' GROUP BY customerId) sales ON sales.customerId = c.customerId LEFT JOIN (SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS totalPayments FROM payment p WHERE p.status = 'Completed' GROUP BY p.customerId) payments ON payments.customerId = c.customerId LEFT JOIN (SELECT s.customerId, COALESCE(SUM(sr.totalAmount), 0) AS totalReturns FROM sales_return sr JOIN sale s ON s.saleId = sr.saleId WHERE sr.status = 'Completed' GROUP BY s.customerId) returns ON returns.customerId = c.customerId HAVING outstandingBalance > 0) AS perCustomer`,
       );
 
-     return res.json({
-       summary: {
-         totalActiveProducts: productCount.totalActiveProducts,
-         totalWarehouses: warehouseCount.totalWarehouses,
-         totalInventoryRecords: inventoryCount.totalInventoryRecords,
-         totalQuantity: stockCount.totalQuantity,
-          lowStockItems: lowStockCount.lowStockItems,
-          outOfStockItems: outOfStockCount.outOfStockItems,
-          replenishmentNeeded: replenishmentCount.replenishmentNeeded,
-         todaySalesTotal: Number(todaySales.total),
-         todaySalesCount: Number(todaySales.count),
-         weekSalesTotal: Number(weekSales.total),
-         weekSalesCount: Number(weekSales.count),
-         monthSalesTotal: Number(monthSales.total),
-         monthSalesCount: Number(monthSales.count),
-         retailSalesTotal: Number(retailSales.total),
-         wholesaleSalesTotal: Number(wholesaleSales.total),
-         totalPayments: Number(totalPayments.total),
-         totalPaymentsCount: Number(totalPayments.count),
-         pendingDeliveries: Number(pendingDeliveries.count),
-         completedDeliveries: Number(completedDeliveries.count),
-         totalReturns: Number(totalReturns.total),
-         totalReturnsCount: Number(totalReturns.count),
-         openMaterialIssues: Number(openMaterialIssues.count),
-         materialIssueBalance: Number(openMaterialIssues.balance),
-         pendingProcurement: Number(pendingProcurement.count),
-         pendingOrders: Number(pendingOrders.count),
-         pendingOrdersTotal: Number(pendingOrders.totalAmount),
-         outstandingBalance: Number(outstandingBalance.outstanding),
-       },
-       stockByStatus: stockByStatusRows,
-       stockByWarehouse: stockByWarehouseRows,
-     });
+      return res.json({
+        summary: {
+          todayDate: todayDate,
+          totalActiveProducts: productCount.totalActiveProducts,
+          totalWarehouses: warehouseCount.totalWarehouses,
+          totalInventoryRecords: inventoryCount.totalInventoryRecords,
+          totalQuantity: stockCount.totalQuantity,
+           lowStockItems: lowStockCount.lowStockItems,
+           outOfStockItems: outOfStockCount.outOfStockItems,
+           replenishmentNeeded: replenishmentCount.replenishmentNeeded,
+          todaySalesTotal: Number(todaySales.total),
+          todaySalesCount: Number(todaySales.count),
+          todayRetailSalesTotal: Number(todayRetailSales.total),
+          todayRetailSalesCount: Number(todayRetailSales.count),
+          todayWholesaleSalesTotal: Number(todayWholesaleSales.total),
+          todayWholesaleSalesCount: Number(todayWholesaleSales.count),
+          weekSalesTotal: Number(weekSales.total),
+          weekSalesCount: Number(weekSales.count),
+          monthSalesTotal: Number(monthSales.total),
+          monthSalesCount: Number(monthSales.count),
+          retailSalesTotal: Number(retailSales.total),
+          wholesaleSalesTotal: Number(wholesaleSales.total),
+          todayPaymentsReceived: Number(todayPayments.total),
+          todayPaymentsReceivedCount: Number(todayPayments.count),
+          totalPayments: Number(totalPayments.total),
+          totalPaymentsCount: Number(totalPayments.count),
+          todayOrdersCount: Number(todayOrders.count),
+          todayDeliveriesCount: Number(todayDeliveries.count),
+          todaySalesReturnsTotal: Number(todayReturns.total),
+          todaySalesReturnsCount: Number(todayReturns.count),
+          todayGoodsReceivedCount: Number(todayGoodsReceived.count),
+          pendingDeliveries: Number(pendingDeliveries.count),
+          completedDeliveries: Number(completedDeliveries.count),
+          totalReturns: Number(totalReturns.total),
+          totalReturnsCount: Number(totalReturns.count),
+          openMaterialIssues: Number(openMaterialIssues.count),
+          materialIssueBalance: Number(openMaterialIssues.balance),
+          pendingProcurement: Number(pendingProcurement.count),
+          pendingOrders: Number(pendingOrders.count),
+          pendingOrdersTotal: Number(pendingOrders.totalAmount),
+          outstandingBalance: Number(outstandingBalance.outstanding),
+        },
+        stockByStatus: stockByStatusRows,
+        stockByWarehouse: stockByWarehouseRows,
+      });
   } catch (error) {
     return next(error);
   }
@@ -407,6 +443,9 @@ export async function getAllDashboardData(req, res, next) {
     const monthLimit = Number(req.query["month-limit"] || 12);
     const productLimit = Number(req.query["product-limit"] || 10);
 
+    const { start: todayStart, end: todayEnd } = getMyanmarTodayRange();
+    const todayDate = getMyanmarDateISO();
+
     const [
       productCount,
       warehouseCount,
@@ -417,6 +456,13 @@ export async function getAllDashboardData(req, res, next) {
       stockByStatusRows,
       stockByWarehouseRows,
       todaySales,
+      todayRetailSales,
+      todayWholesaleSales,
+      todayPayments,
+      todayOrders,
+      todayDeliveries,
+      todayReturns,
+      todayGoodsReceived,
       weekSales,
       monthSales,
       retailSales,
@@ -453,10 +499,17 @@ pendingOrders,
       pool.execute(`SELECT COUNT(*) AS lowStockItems FROM inventory i ${AGG_JOIN} WHERE COALESCE(agg.totalQuantity, i.quantity) > 0 AND COALESCE(agg.totalQuantity, i.quantity) <= COALESCE(agg.maxReorderLevel, i.reorderLevel)`),
       pool.execute(`SELECT COUNT(*) AS outOfStockItems FROM inventory i ${AGG_JOIN} WHERE COALESCE(agg.totalQuantity, 0) = 0`),
       pool.execute(`SELECT ${AGG_STOCK_STATUS}, COUNT(*) AS itemCount FROM inventory i ${AGG_JOIN} GROUP BY stockStatus ORDER BY stockStatus`),
-      pool.execute(`SELECT w.warehouseId, w.warehouseName, COUNT(i.inventoryId) AS inventoryRecords, COALESCE(SUM(i.quantity), 0) AS quantity FROM warehouse w LEFT JOIN inventory i ON i.warehouseId = w.warehouseId GROUP BY w.warehouseId, w.warehouseName ORDER BY w.warehouseName`),
-      pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE DATE(saleDate) = ? AND status = 'Completed'", [new Date().toISOString().split("T")[0]]),
-      pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND status = 'Completed'", [new Date(Date.now() - new Date().getDay() * 86400000).toISOString()]),
-      pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND status = 'Completed'", [new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString()]),
+      pool.execute("SELECT w.warehouseId, w.warehouseName, COUNT(i.inventoryId) AS inventoryRecords, COALESCE(SUM(i.quantity), 0) AS quantity FROM warehouse w LEFT JOIN inventory i ON i.warehouseId = w.warehouseId GROUP BY w.warehouseId, w.warehouseName ORDER BY w.warehouseName"),
+      pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND saleDate < ? AND status = 'Completed'", [todayStart, todayEnd]),
+      pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND saleDate < ? AND saleType = 'Retail' AND status = 'Completed'", [todayStart, todayEnd]),
+      pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND saleDate < ? AND saleType = 'Wholesale' AND status = 'Completed'", [todayStart, todayEnd]),
+      pool.execute("SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count FROM payment WHERE paymentDate >= ? AND paymentDate < ? AND status = 'Completed'", [todayStart, todayEnd]),
+      pool.execute("SELECT COUNT(*) AS count FROM sale WHERE saleDate >= ? AND saleDate < ? AND saleType = 'Wholesale'", [todayStart, todayEnd]),
+      pool.execute("SELECT COUNT(*) AS count FROM delivery WHERE deliveryDate >= ? AND deliveryDate < ? AND status = 'Delivered'", [todayStart, todayEnd]),
+      pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sales_return WHERE returnDate >= ? AND returnDate < ? AND status = 'Completed'", [todayStart, todayEnd]),
+      pool.execute("SELECT COUNT(*) AS count FROM goods_receipt WHERE receivedDate >= ? AND receivedDate < ? AND status IN ('Received', 'Allocated')", [todayStart, todayEnd]),
+      pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND status = 'Completed'", [getMyanmarWeekStart()]),
+      pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND status = 'Completed'", [getMyanmarMonthStart()]),
       pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total FROM sale WHERE saleType = 'Retail' AND status = 'Completed'"),
       pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed'"),
       pool.execute("SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count FROM payment WHERE status = 'Completed'"),
@@ -494,6 +547,7 @@ pool.execute(`SELECT COALESCE(SUM(outstandingBalance), 0) AS total FROM (SELECT 
 
     return res.json({
        summary: {
+         todayDate: todayDate,
          totalActiveProducts: productCount[0][0].totalActiveProducts,
          totalWarehouses: warehouseCount[0][0].totalWarehouses,
          totalInventoryRecords: inventoryCount[0][0].totalInventoryRecords,
@@ -502,14 +556,28 @@ pool.execute(`SELECT COALESCE(SUM(outstandingBalance), 0) AS total FROM (SELECT 
          outOfStockItems: Number(outOfStockCount[0][0].outOfStockItems),
          todaySalesTotal: Number(todaySales[0][0]?.total),
          todaySalesCount: Number(todaySales[0][0]?.count),
+         todayRetailSalesTotal: Number(todayRetailSales[0][0]?.total),
+         todayRetailSalesCount: Number(todayRetailSales[0][0]?.count),
+         todayWholesaleSalesTotal: Number(todayWholesaleSales[0][0]?.total),
+         todayWholesaleSalesCount: Number(todayWholesaleSales[0][0]?.count),
          weekSalesTotal: Number(weekSales[0][0]?.total),
          weekSalesCount: Number(weekSales[0][0]?.count),
          monthSalesTotal: Number(monthSales[0][0]?.total),
          monthSalesCount: Number(monthSales[0][0]?.count),
          retailSalesTotal: Number(retailSales[0][0]?.total),
          wholesaleSalesTotal: Number(wholesaleSales[0][0]?.total),
+          todayPaymentsReceived: Number(todayPayments[0][0]?.total),
+          todayPaymentsReceivedCount: Number(todayPayments[0][0]?.count),
+          todaysTakings:
+            Number(todayRetailSales[0][0]?.total) +
+            Number(todayPayments[0][0]?.total),
          totalPayments: Number(totalPayments[0][0]?.total),
          totalPaymentsCount: Number(totalPayments[0][0]?.count),
+         todayOrdersCount: Number(todayOrders[0][0]?.count),
+         todayDeliveriesCount: Number(todayDeliveries[0][0]?.count),
+         todaySalesReturnsTotal: Number(todayReturns[0][0]?.total),
+         todaySalesReturnsCount: Number(todayReturns[0][0]?.count),
+         todayGoodsReceivedCount: Number(todayGoodsReceived[0][0]?.count),
          pendingDeliveries: Number(pendingDeliveries[0][0]?.count),
          completedDeliveries: Number(completedDeliveries[0][0]?.count),
          totalReturns: Number(totalReturns[0][0]?.total),

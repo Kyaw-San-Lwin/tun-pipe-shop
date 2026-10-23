@@ -160,7 +160,6 @@ All shared components are in `client/src/components/` and exported via `index.js
 | Change | HCI Principle |
 |--------|---------------|
 | Customer modal form uses `<Input>` and `<Select>` shared components | H4 — Consistency |
-| Credit limit input has helper placeholder "Leave blank for no limit" | H2 — Match with real world |
 | Edit/Deactivate buttons use `<Button>` components | H4 — Consistency |
 | Deactivate action uses `<ConfirmationDialog>` | H3, H5 — User control & Error prevention |
 | Loading/Empty states use shared components | H1 — Visibility |

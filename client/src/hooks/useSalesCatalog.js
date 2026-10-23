@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api/client";
 import { getSalesUnits, resolveUnitPrice } from "../utils/salesHelpers";
 
-export default function useSalesCatalog({ customerType } = {}) {
+export default function useSalesCatalog({ customerType, search, page, pageSize, onPageOutOfRange } = {}) {
   const [products, setProducts] = useState([]);
   const [productMap, setProductMap] = useState({});
   const [unitsByProduct, setUnitsByProduct] = useState({});
@@ -12,18 +12,42 @@ export default function useSalesCatalog({ customerType } = {}) {
   const availabilityCache = useRef({});
   const [availabilityByProduct, setAvailabilityByProduct] = useState({});
   const [loading, setLoading] = useState(true);
+  const [pagination, setPagination] = useState(null);
   const [loadingAvailability, setLoadingAvailability] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
     let active = true;
+    const customerUrl = customerType
+      ? `/customers?status=Active&customerType=${encodeURIComponent(customerType)}`
+      : "/customers?status=Active";
+    Promise.all([apiRequest(customerUrl), apiRequest("/warehouses?status=Active")])
+      .then(([customerData, warehouseData]) => {
+        if (!active) return;
+        setCustomers(customerData.customers || []);
+        setWarehouses(warehouseData.warehouses || []);
+      })
+      .catch((requestError) => {
+        if (active) setError(requestError.message);
+      });
+    return () => { active = false; };
+  }, [customerType]);
+
+  useEffect(() => {
+    let active = true;
     const loadData = async () => {
+      setLoading(true);
+      setError("");
       try {
-        const [productData, customerData, warehouseData] = await Promise.all([
-          apiRequest("/products?status=Active"),
-          apiRequest(customerType ? `/customers?status=Active&customerType=${encodeURIComponent(customerType)}` : "/customers?status=Active"),
-          apiRequest("/warehouses?status=Active"),
-        ]);
+        const paginated = Number.isInteger(page) && Number.isInteger(pageSize);
+        const productParams = new URLSearchParams({ status: "Active" });
+        if (paginated) {
+          productParams.set("page", String(page));
+          productParams.set("pageSize", String(pageSize));
+          productParams.set("includeDetails", "true");
+          if (search?.trim()) productParams.set("search", search.trim());
+        }
+        const productData = await apiRequest(`/products?${productParams.toString()}`);
         if (!active) return;
         const productList = productData.products || [];
         const productLookup = {};
@@ -32,8 +56,20 @@ export default function useSalesCatalog({ customerType } = {}) {
         });
         setProducts(productList);
         setProductMap(productLookup);
-        setCustomers(customerData.customers || []);
-        setWarehouses(warehouseData.warehouses || []);
+        setPagination(productData.pagination || null);
+        if (paginated && productData.pagination?.totalPages > 0 && page > productData.pagination.totalPages) {
+          onPageOutOfRange?.(productData.pagination.totalPages);
+        }
+        if (paginated) {
+          const unitsMap = productData.unitsByProduct || {};
+          const pricingMap = productData.pricingByProduct || {};
+          setUnitsByProduct(unitsMap);
+          setPricingByProduct(pricingMap);
+          const availabilityMap = productData.availabilityByProduct || {};
+          setAvailabilityByProduct(availabilityMap);
+          availabilityCache.current = availabilityMap;
+          return;
+        }
 
         const unitResults = await Promise.all(
           productList.map((product) => apiRequest(`/products/${product.productId}/units?status=Active`)),
@@ -76,7 +112,7 @@ export default function useSalesCatalog({ customerType } = {}) {
     return () => {
       active = false;
     };
-  }, [customerType]);
+  }, [onPageOutOfRange, page, pageSize, search]);
 
   const fetchAvailability = useCallback(async (productId) => {
     const id = Number(productId);
@@ -90,7 +126,7 @@ export default function useSalesCatalog({ customerType } = {}) {
       setAvailabilityByProduct((previous) => ({ ...previous, [id]: data }));
       return data;
     } catch (requestError) {
-      if (id) setError(requestError.message);
+      if (id) setError(requestError.message || "Could not load product availability.");
       return null;
     } finally {
       setLoadingAvailability(false);
@@ -126,6 +162,7 @@ export default function useSalesCatalog({ customerType } = {}) {
     loading,
     loadingAvailability,
     error,
+    pagination,
     fetchAvailability,
     getAvailability: (productId) => availabilityByProduct[Number(productId)] || null,
     getAvailabilityCached: (productId) => availabilityCache.current[Number(productId)] || null,

@@ -1,7 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import Chart from "chart.js/auto";
+import { useNavigate } from "react-router-dom";
 import { apiRequest } from "../api/client";
 import { formatCurrency, formatDate } from "../utils/salesHelpers";
+import {
+  buildDashboardUrl,
+  buildSectionUrl,
+  extractDashboardData,
+} from "../utils/dashboardLogic";
 import {
   Alert,
   EmptyState,
@@ -27,6 +33,48 @@ function SummaryCard({ label, value, tone }) {
   );
 }
 
+function SummarySubCard({ label, value, tone }) {
+  return (
+    <div className="rounded-lg border border-slate-200 px-3 py-2">
+      <p className={`mb-1 h-1 w-8 rounded ${tone}`} />
+      <p className="text-xs text-slate-500">{label}</p>
+      <p className="text-lg font-semibold text-slate-800">{value}</p>
+    </div>
+  );
+}
+
+function CollapsibleSection({ title, children, defaultOpen = true }) {
+  const [open, setOpen] = useState(defaultOpen);
+  const id = useId();
+  const contentId = `collapsible-content-${id}`;
+  return (
+    <article className="rounded-xl bg-white p-6 shadow">
+      <button
+        type="button"
+        className="mb-4 flex w-full items-center justify-between text-left outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 rounded"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        aria-controls={contentId}
+      >
+        <h3 className="text-lg font-semibold text-slate-800">{title}</h3>
+        <span
+          className={`transition-transform duration-200 text-slate-400 ${
+            open ? "rotate-180" : ""
+          }`}
+          aria-hidden="true"
+        >
+          ▼
+        </span>
+      </button>
+      {open && (
+        <div id={contentId} className="collapsible-content">
+          {children}
+        </div>
+      )}
+    </article>
+  );
+}
+
 function RefreshButton({ onRefresh, disabled }) {
   return (
     <button
@@ -42,59 +90,6 @@ function RefreshButton({ onRefresh, disabled }) {
       Refresh
     </button>
   );
-}
-
-function normalizeDashboardData(payload) {
-  const summary = payload?.summary;
-  const stockByStatus = Array.isArray(payload?.stockByStatus)
-    ? payload.stockByStatus
-    : [];
-  const stockByWarehouse = Array.isArray(payload?.stockByWarehouse)
-    ? payload.stockByWarehouse
-    : [];
-
-  if (
-    !summary ||
-    !Array.isArray(payload?.stockByStatus) ||
-    !Array.isArray(payload?.stockByWarehouse)
-  ) {
-    throw new Error("Dashboard data is incomplete.");
-  }
-
-  return { summary, stockByStatus, stockByWarehouse };
-}
-
-function extractDashboardData(payload) {
-  const monthlySales = payload.monthlySales;
-  const topProducts = payload.topProducts;
-  const lowStock = payload.lowStock?.items || [];
-  const pendingOrders = payload.pendingOrders?.orders || [];
-  const balances = payload.balances?.customers || [];
-  const recentReturns = payload.recentReturns?.returns || [];
-  const deliveries = payload.pendingDeliveries?.deliveries || [];
-  const forecasts = payload.latestForecasts?.forecasts || [];
-  const materialIssues = payload.materialIssues?.issues || [];
-
-  return {
-    data: normalizeDashboardData(payload),
-    monthlySales: monthlySales || [],
-    topProducts: topProducts || [],
-    lowStock,
-    pendingOrders,
-    balances,
-    recentReturns,
-    deliveries,
-    forecasts,
-    materialIssues,
-    pagination: {
-      lowStock: payload.lowStock?.pagination,
-      pendingOrders: payload.pendingOrders?.pagination,
-      balances: payload.balances?.pagination,
-      returns: payload.recentReturns?.pagination,
-      deliveries: payload.pendingDeliveries?.pagination,
-      forecasts: payload.latestForecasts?.pagination,
-    },
-  };
 }
 
 const lowStockColumns = [
@@ -163,7 +158,7 @@ const returnsColumns = [
 const deliveriesColumns = [
   { key: "deliveryDate", header: "Date", render: (v) => formatDate(v) },
   { key: "customerName", header: "Customer" },
-  { key: "deliveredBy", header: "Deliver By", render: (v) => formatDate(v) },
+  { key: "deliverBy", header: "Deliver By" },
   {
     key: "deliveredQuantity",
     header: "Qty",
@@ -223,6 +218,7 @@ const materialIssuesColumns = [
 ];
 
 export default function DashboardPage() {
+  const navigate = useNavigate();
   const [data, setData] = useState(null);
   const [monthlySales, setMonthlySales] = useState([]);
   const [topProducts, setTopProducts] = useState([]);
@@ -234,6 +230,8 @@ export default function DashboardPage() {
   const [forecasts, setForecasts] = useState([]);
   const [materialIssues, setMaterialIssues] = useState([]);
   const [error, setError] = useState("");
+  const [sectionErrors, setSectionErrors] = useState({});
+  const [refreshKey, setRefreshKey] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingLowStock, setLoadingLowStock] = useState(false);
   const [loadingOrders, setLoadingOrders] = useState(false);
@@ -254,190 +252,237 @@ export default function DashboardPage() {
   const warehouseChartRef = useRef(null);
   const salesChartRef = useRef(null);
   const productChartRef = useRef(null);
-
-  const initialFetchUrl = useCallback(() => {
-    const params = new URLSearchParams({
-      "low-stock-page": lowStockPage,
-      "low-stock-limit": pageSize,
-      "orders-page": pendingOrdersPage,
-      "orders-limit": pageSize,
-      "balances-page": balancesPage,
-      "balances-limit": pageSize,
-      "deliveries-page": deliveriesPage,
-      "deliveries-limit": pageSize,
-      "returns-page": returnsPage,
-      "returns-limit": pageSize,
-      "forecasts-page": forecastsPage,
-      "forecasts-limit": pageSize,
-      "material-issues-limit": pageSize,
-      "month-limit": 12,
-      "product-limit": 10,
-    });
-    return `/dashboard?${params.toString()}`;
-  }, [
-    lowStockPage,
-    pendingOrdersPage,
-    balancesPage,
-    deliveriesPage,
-    returnsPage,
-    forecastsPage,
-    pageSize,
-  ]);
+  const fetchAbort = useRef(null);
+  const refreshGuard = useRef(false);
 
   useEffect(() => {
-    if (dashboardReady.current) return;
-
-    let active = true;
-
-    async function fetchDashboard() {
-      setRefreshing(true);
-      try {
-        const payload = await apiRequest(initialFetchUrl());
-
-        if (active) {
-          const extracted = extractDashboardData(payload);
-          setData(extracted.data);
-          setMonthlySales(extracted.monthlySales);
-          setTopProducts(extracted.topProducts);
-          setLowStock(extracted.lowStock);
-          setPendingOrders(extracted.pendingOrders);
-          setBalances(extracted.balances);
-          setRecentReturns(extracted.recentReturns);
-          setDeliveries(extracted.deliveries);
-          setForecasts(extracted.forecasts);
-          setMaterialIssues(extracted.materialIssues);
-          setPagination(extracted.pagination);
-          setError("");
-          dashboardReady.current = true;
-        }
-      } catch (requestError) {
-        if (active) setError(requestError.message);
-      } finally {
-        if (active) setRefreshing(false);
-      }
+    if (fetchAbort.current) {
+      fetchAbort.current.abort();
     }
+    const controller = new AbortController();
+    fetchAbort.current = controller;
 
-    fetchDashboard();
-    return () => {
-      active = false;
-    };
-  }, [initialFetchUrl]);
+    const url = buildDashboardUrl(
+      {
+        lowStockPage,
+        pendingOrdersPage,
+        balancesPage,
+        deliveriesPage,
+        returnsPage,
+        forecastsPage,
+      },
+      pageSize,
+    );
+
+    setRefreshing(true);
+    apiRequest(url, { signal: controller.signal })
+      .then((payload) => {
+        if (controller.signal.aborted) return;
+        refreshGuard.current = false;
+        const extracted = extractDashboardData(payload);
+        setData(extracted.data);
+        setMonthlySales(extracted.monthlySales);
+        setTopProducts(extracted.topProducts);
+        setLowStock(extracted.lowStock);
+        setPendingOrders(extracted.pendingOrders);
+        setBalances(extracted.balances);
+        setRecentReturns(extracted.recentReturns);
+        setDeliveries(extracted.deliveries);
+        setForecasts(extracted.forecasts);
+        setMaterialIssues(extracted.materialIssues);
+        setPagination(extracted.pagination);
+        setError("");
+        setSectionErrors({});
+        dashboardReady.current = true;
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        refreshGuard.current = false;
+        if (err.name === "AbortError") return;
+        setError(err.message);
+        setData(null);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setRefreshing(false);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshKey]);
 
   useEffect(() => {
-    if (!dashboardReady.current || lowStockPage === 1) return;
+    if (!dashboardReady.current || refreshGuard.current) return;
+    const controller = new AbortController();
     async function fetchLowStock() {
       setLoadingLowStock(true);
       try {
         const payload = await apiRequest(
-          `/dashboard/low-stock?limit=${pageSize}&page=${lowStockPage}`,
+          buildSectionUrl("lowStock", lowStockPage, pageSize),
+          { signal: controller.signal },
         );
         setLowStock(payload.lowStock || []);
         setPagination((prev) => ({ ...prev, lowStock: payload.pagination }));
+        setSectionErrors((prev) => {
+          const copy = { ...prev };
+          delete copy.lowStock;
+          return copy;
+        });
       } catch (err) {
-        setError(err.message);
+        if (err.name === "AbortError") return;
+        setSectionErrors((prev) => ({ ...prev, lowStock: err.message }));
+        setLowStock([]);
       } finally {
-        setLoadingLowStock(false);
+        if (!controller.signal.aborted) setLoadingLowStock(false);
       }
     }
     fetchLowStock();
+    return () => controller.abort();
   }, [lowStockPage, pageSize]);
 
   useEffect(() => {
-    if (!dashboardReady.current || pendingOrdersPage === 1) return;
+    if (!dashboardReady.current || refreshGuard.current) return;
+    const controller = new AbortController();
     async function fetchOrders() {
       setLoadingOrders(true);
       try {
         const payload = await apiRequest(
-          `/dashboard/pending-orders?limit=${pageSize}&page=${pendingOrdersPage}`,
+          buildSectionUrl("orders", pendingOrdersPage, pageSize),
+          { signal: controller.signal },
         );
         setPendingOrders(payload.orders || []);
         setPagination((prev) => ({
           ...prev,
           pendingOrders: payload.pagination,
         }));
+        setSectionErrors((prev) => {
+          const copy = { ...prev };
+          delete copy.orders;
+          return copy;
+        });
       } catch (err) {
-        setError(err.message);
+        if (err.name === "AbortError") return;
+        setSectionErrors((prev) => ({ ...prev, orders: err.message }));
+        setPendingOrders([]);
       } finally {
-        setLoadingOrders(false);
+        if (!controller.signal.aborted) setLoadingOrders(false);
       }
     }
     fetchOrders();
+    return () => controller.abort();
   }, [pendingOrdersPage, pageSize]);
 
   useEffect(() => {
-    if (!dashboardReady.current || balancesPage === 1) return;
+    if (!dashboardReady.current || refreshGuard.current) return;
+    const controller = new AbortController();
     async function fetchBalances() {
       setLoadingBalances(true);
       try {
         const payload = await apiRequest(
-          `/dashboard/outstanding-balances?limit=${pageSize}&page=${balancesPage}`,
+          buildSectionUrl("balances", balancesPage, pageSize),
+          { signal: controller.signal },
         );
         setBalances(payload.customers || []);
         setPagination((prev) => ({ ...prev, balances: payload.pagination }));
+        setSectionErrors((prev) => {
+          const copy = { ...prev };
+          delete copy.balances;
+          return copy;
+        });
       } catch (err) {
-        setError(err.message);
+        if (err.name === "AbortError") return;
+        setSectionErrors((prev) => ({ ...prev, balances: err.message }));
+        setBalances([]);
       } finally {
-        setLoadingBalances(false);
+        if (!controller.signal.aborted) setLoadingBalances(false);
       }
     }
     fetchBalances();
+    return () => controller.abort();
   }, [balancesPage, pageSize]);
 
   useEffect(() => {
-    if (!dashboardReady.current || deliveriesPage === 1) return;
+    if (!dashboardReady.current || refreshGuard.current) return;
+    const controller = new AbortController();
     async function fetchDeliveries() {
       setLoadingDeliveries(true);
       try {
         const payload = await apiRequest(
-          `/dashboard/pending-deliveries?limit=${pageSize}&page=${deliveriesPage}`,
+          buildSectionUrl("deliveries", deliveriesPage, pageSize),
+          { signal: controller.signal },
         );
         setDeliveries(payload.deliveries || []);
         setPagination((prev) => ({ ...prev, deliveries: payload.pagination }));
+        setSectionErrors((prev) => {
+          const copy = { ...prev };
+          delete copy.deliveries;
+          return copy;
+        });
       } catch (err) {
-        setError(err.message);
+        if (err.name === "AbortError") return;
+        setSectionErrors((prev) => ({ ...prev, deliveries: err.message }));
+        setDeliveries([]);
       } finally {
-        setLoadingDeliveries(false);
+        if (!controller.signal.aborted) setLoadingDeliveries(false);
       }
     }
     fetchDeliveries();
+    return () => controller.abort();
   }, [deliveriesPage, pageSize]);
 
   useEffect(() => {
-    if (!dashboardReady.current || returnsPage === 1) return;
+    if (!dashboardReady.current || refreshGuard.current) return;
+    const controller = new AbortController();
     async function fetchReturns() {
       setLoadingReturns(true);
       try {
         const payload = await apiRequest(
-          `/dashboard/recent-returns?limit=${pageSize}&page=${returnsPage}`,
+          buildSectionUrl("returns", returnsPage, pageSize),
+          { signal: controller.signal },
         );
         setRecentReturns(payload.returns || []);
         setPagination((prev) => ({ ...prev, returns: payload.pagination }));
+        setSectionErrors((prev) => {
+          const copy = { ...prev };
+          delete copy.returns;
+          return copy;
+        });
       } catch (err) {
-        setError(err.message);
+        if (err.name === "AbortError") return;
+        setSectionErrors((prev) => ({ ...prev, returns: err.message }));
+        setRecentReturns([]);
       } finally {
-        setLoadingReturns(false);
+        if (!controller.signal.aborted) setLoadingReturns(false);
       }
     }
     fetchReturns();
+    return () => controller.abort();
   }, [returnsPage, pageSize]);
 
   useEffect(() => {
-    if (!dashboardReady.current || forecastsPage === 1) return;
+    if (!dashboardReady.current || refreshGuard.current) return;
+    const controller = new AbortController();
     async function fetchForecasts() {
       setLoadingForecasts(true);
       try {
         const payload = await apiRequest(
-          `/dashboard/latest-forecasts?limit=${pageSize}&page=${forecastsPage}`,
+          buildSectionUrl("forecasts", forecastsPage, pageSize),
+          { signal: controller.signal },
         );
         setForecasts(payload.forecasts || []);
         setPagination((prev) => ({ ...prev, forecasts: payload.pagination }));
+        setSectionErrors((prev) => {
+          const copy = { ...prev };
+          delete copy.forecasts;
+          return copy;
+        });
       } catch (err) {
-        setError(err.message);
+        if (err.name === "AbortError") return;
+        setSectionErrors((prev) => ({ ...prev, forecasts: err.message }));
+        setForecasts([]);
       } finally {
-        setLoadingForecasts(false);
+        if (!controller.signal.aborted) setLoadingForecasts(false);
       }
     }
     fetchForecasts();
+    return () => controller.abort();
   }, [forecastsPage, pageSize]);
 
   useEffect(() => {
@@ -478,8 +523,10 @@ export default function DashboardPage() {
         labels: data.stockByWarehouse.map((row) => row.warehouseName),
         datasets: [
           {
-            label: "Stock quantity",
-            data: data.stockByWarehouse.map((row) => Number(row.quantity)),
+            label: "Inventory records",
+            data: data.stockByWarehouse.map((row) =>
+              Number(row.inventoryRecords),
+            ),
             backgroundColor: "#2563eb",
             borderRadius: 6,
           },
@@ -510,9 +557,6 @@ export default function DashboardPage() {
     const wholesaleData = monthlySales
       .map((row) => Number(row.wholesaleSales))
       .reverse();
-    const totalData = monthlySales
-      .map((row) => Number(row.totalSales))
-      .reverse();
 
     const salesChart = new Chart(salesChartRef.current, {
       type: "bar",
@@ -531,18 +575,11 @@ export default function DashboardPage() {
             backgroundColor: "#8b5cf6",
             borderRadius: 4,
           },
-          {
-            label: "Total",
-            data: totalData,
-            backgroundColor: "#10b981",
-            borderRadius: 4,
-          },
         ],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        interaction: { mode: "index", intersect: false },
         plugins: {
           tooltip: {
             callbacks: {
@@ -552,7 +589,12 @@ export default function DashboardPage() {
           },
         },
         scales: {
-          y: { beginAtZero: true, ticks: { callback: (v) => `${v} MMK` } },
+          x: { stacked: true },
+          y: {
+            beginAtZero: true,
+            stacked: true,
+            ticks: { callback: (v) => `${v} MMK` },
+          },
         },
       },
     });
@@ -597,39 +639,32 @@ export default function DashboardPage() {
     <section>
       <PageHeader
         title="Dashboard"
-        description="Live overview of Tun Pipe Shop operations."
+        description={
+          data ? (
+            <>
+              Live overview of Tun Pipe Shop operations.
+              <br />
+              Today (
+              <time dateTime={summary?.todayDate}>
+                {summary?.todayDate || "—"}
+              </time>
+              ) in Yangon (UTC+6:30).
+            </>
+          ) : (
+            "Live overview of Tun Pipe Shop operations."
+          )
+        }
       >
         <RefreshButton
           onRefresh={() => {
-            dashboardReady.current = false;
+            refreshGuard.current = true;
             setLowStockPage(1);
             setPendingOrdersPage(1);
             setBalancesPage(1);
             setDeliveriesPage(1);
             setReturnsPage(1);
             setForecastsPage(1);
-            setRefreshing(true);
-            apiRequest(initialFetchUrl())
-              .then((payload) => {
-                const extracted = extractDashboardData(payload);
-                setData(extracted.data);
-                setMonthlySales(extracted.monthlySales);
-                setTopProducts(extracted.topProducts);
-                setLowStock(extracted.lowStock);
-                setPendingOrders(extracted.pendingOrders);
-                setBalances(extracted.balances);
-                setRecentReturns(extracted.recentReturns);
-                setDeliveries(extracted.deliveries);
-                setForecasts(extracted.forecasts);
-                setMaterialIssues(extracted.materialIssues);
-                setPagination(extracted.pagination);
-                setError("");
-                dashboardReady.current = true;
-              })
-              .catch((err) => setError(err.message))
-              .finally(() => {
-                setRefreshing(false);
-              });
+            setRefreshKey((k) => k + 1);
           }}
           disabled={refreshing}
         />
@@ -652,44 +687,94 @@ export default function DashboardPage() {
 
       {data && summary && (
         <>
-          <div className="mt-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          <div className="mt-6 grid gap-4 xl:grid-cols-4">
+            <article className="relative rounded-xl bg-white p-6 shadow xl:col-span-2">
+              <div className="h-2 w-12 rounded bg-green-600" />
+              <p className="mt-4 text-sm text-slate-500">Today's Takings</p>
+              <p className="mt-1 text-4xl font-extrabold text-slate-800">
+                {formatCurrency(summary.todaysTakings)}
+              </p>
+              <p className="mt-3 text-xs text-slate-400">
+                Retail sales + wholesale payments received
+              </p>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <SummarySubCard
+                  label="Retail sales"
+                  value={formatCurrency(summary.todayRetailSalesTotal)}
+                  tone="bg-green-500"
+                />
+                <SummarySubCard
+                  label="Wholesale payments"
+                  value={formatCurrency(summary.todayPaymentsReceived)}
+                  tone="bg-cyan-500"
+                />
+              </div>
+            </article>
+            <article className="rounded-xl bg-white p-6 shadow xl:col-span-2">
+              <div className="h-2 w-12 rounded bg-green-400" />
+              <p className="mt-4 text-sm text-slate-500">
+                Today's Wholesale Sales
+              </p>
+              <p className="mt-1 text-4xl font-extrabold text-slate-800">
+                {formatCurrency(summary.todayWholesaleSalesTotal)}
+              </p>
+              <p className="mt-3 text-xs text-slate-400">
+                New wholesale voucher value (incl. credit sales)
+              </p>
+            </article>
+          </div>
+
+          <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <SummaryCard
-              label="Today's Sales"
-              value={formatCurrency(summary.todaySalesTotal)}
-              tone="bg-green-600"
-            />
-            <SummaryCard
-              label="Pending Orders"
-              value={summary.pendingOrders}
+              label="Today's Wholesale Orders"
+              value={summary.todayOrdersCount}
               tone="bg-blue-600"
             />
             <SummaryCard
-              label="Outstanding Balance"
-              value={formatCurrency(summary.outstandingBalance)}
+              label="Today's Deliveries"
+              value={summary.todayDeliveriesCount}
+              tone="bg-amber-600"
+            />
+            <SummaryCard
+              label="Today's Sales Returns"
+              value={formatCurrency(summary.todaySalesReturnsTotal)}
               tone="bg-red-600"
             />
             <SummaryCard
-              label="Pending Deliveries"
-              value={summary.pendingDeliveries}
-              tone="bg-amber-600"
+              label="Today's Goods Received"
+              value={summary.todayGoodsReceivedCount}
+              tone="bg-indigo-600"
             />
           </div>
 
           <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-             <SummaryCard
+            <SummaryCard
+              label="Pending Orders"
+              value={summary.pendingOrders}
+              tone="bg-blue-500"
+            />
+            <SummaryCard
+              label="Outstanding Balance"
+              value={formatCurrency(summary.outstandingBalance)}
+              tone="bg-red-500"
+            />
+            <SummaryCard
+              label="Pending Deliveries"
+              value={summary.pendingDeliveries}
+              tone="bg-amber-400"
+            />
+            <SummaryCard
               label="Low / Out of Stock"
               value={lowStockCount}
               tone="bg-orange-500"
             />
+          </div>
+
+          <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <SummaryCard
               label="Replenishment Needed"
               value={summary?.replenishmentNeeded || 0}
-              tone="bg-amber-400"
-            />
-            <SummaryCard
-              label="Total Payments"
-              value={formatCurrency(summary.totalPayments)}
-              tone="bg-cyan-600"
+              tone="bg-amber-300"
             />
             <SummaryCard
               label="Open Material Issues"
@@ -750,64 +835,142 @@ export default function DashboardPage() {
             </h3>
             <div className="space-y-3">
               {lowStockCount > 0 && (
-                <Alert type="warning" className="flex items-center gap-2">
-                  <span aria-hidden="true" className="text-amber-600">
-                    ⚠
-                  </span>
-                  <span>
-                    {lowStockCount} product{lowStockCount > 1 ? "s are" : " is"}{" "}
-                    low or out of stock. Review the Inventory page.
-                  </span>
+                <Alert type="warning">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2">
+                      <span aria-hidden="true" className="text-amber-600">
+                        ⚠
+                      </span>
+                      <span>
+                        {lowStockCount} product{lowStockCount > 1 ? "s are" : " is"}{" "}
+                        low or out of stock.
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => navigate("/inventory")}
+                      className="text-sm font-medium text-blue-600 hover:text-blue-800 underline"
+                    >
+                      Review inventory →
+                    </button>
+                  </div>
                 </Alert>
               )}
               {Number(summary?.replenishmentNeeded) > 0 && (
-                <Alert type="info" className="flex items-center gap-2">
-                  <span aria-hidden="true" className="text-amber-400">
-                    ⚊
-                  </span>
-                  <span>
-                    {summary.replenishmentNeeded} product{summary.replenishmentNeeded > 1 ? "s need" : " needs"} main shop replenishment. Transfer from warehouse.
-                  </span>
+                <Alert type="info">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2">
+                      <span aria-hidden="true" className="text-amber-400">
+                        ⚊
+                      </span>
+                      <span>
+                        {summary.replenishmentNeeded} product
+                        {summary.replenishmentNeeded > 1 ? "s need" : " needs"} main
+                        shop replenishment.
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => navigate("/inventory")}
+                      className="text-sm font-medium text-blue-600 hover:text-blue-800 underline"
+                    >
+                      Transfer from warehouse →
+                    </button>
+                  </div>
+                </Alert>
+              )}
+              {Number(summary.pendingOrders) > 0 && (
+                <Alert type="info">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2">
+                      <span aria-hidden="true" className="text-blue-500">
+                        📋
+                      </span>
+                      <span>
+                        {summary.pendingOrders} pending order
+                        {summary.pendingOrders > 1 ? "s need" : " needs"} attention.
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => navigate("/sales/wholesale")}
+                      className="text-sm font-medium text-blue-600 hover:text-blue-800 underline"
+                    >
+                      Review orders →
+                    </button>
+                  </div>
                 </Alert>
               )}
               {Number(summary.pendingDeliveries) > 0 && (
-                <Alert type="info" className="flex items-center gap-2">
-                  <span aria-hidden="true" className="text-blue-600">
-                    🚚
-                  </span>
-                  <span>
-                    {summary.pendingDeliveries} deliver
-                    {summary.pendingDeliveries > 1 ? "ies" : "y"} pending. Track
-                    from the Deliveries page.
-                  </span>
+                <Alert type="info">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2">
+                      <span aria-hidden="true" className="text-blue-600">
+                        🚚
+                      </span>
+                      <span>
+                        {summary.pendingDeliveries} deliver
+                        {summary.pendingDeliveries > 1 ? "ies" : "y"} pending.
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => navigate("/deliveries")}
+                      className="text-sm font-medium text-blue-600 hover:text-blue-800 underline"
+                    >
+                      Track deliveries →
+                    </button>
+                  </div>
                 </Alert>
               )}
               {Number(summary.openMaterialIssues) > 0 && (
-                <Alert type="info" className="flex items-center gap-2">
-                  <span aria-hidden="true" className="text-cyan-600">
-                    📄
-                  </span>
-                  <span>
-                    {summary.openMaterialIssues} open material issue
-                    {summary.openMaterialIssues > 1 ? "s" : ""}. Review from the
-                    Material Issues page.
-                  </span>
+                <Alert type="info">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2">
+                      <span aria-hidden="true" className="text-cyan-600">
+                        📄
+                      </span>
+                      <span>
+                        {summary.openMaterialIssues} open material issue
+                        {summary.openMaterialIssues > 1 ? "s" : ""}.
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => navigate("/material-issues")}
+                      className="text-sm font-medium text-blue-600 hover:text-blue-800 underline"
+                    >
+                      Open issues →
+                    </button>
+                  </div>
                 </Alert>
               )}
               {Number(summary.pendingProcurement) > 0 && (
-                <Alert type="info" className="flex items-center gap-2">
-                  <span aria-hidden="true" className="text-rose-600">
-                    🛒
-                  </span>
-                  <span>
-                    {summary.pendingProcurement} procurement request
-                    {summary.pendingProcurement > 1 ? "s are" : " is"} pending
-                    approval.
-                  </span>
+                <Alert type="info">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2">
+                      <span aria-hidden="true" className="text-rose-600">
+                        🛒
+                      </span>
+                      <span>
+                        {summary.pendingProcurement} procurement request
+                        {summary.pendingProcurement > 1 ? "s are" : " is"} pending
+                        approval.
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => navigate("/external-procurements")}
+                      className="text-sm font-medium text-blue-600 hover:text-blue-800 underline"
+                    >
+                      Review procurements →
+                    </button>
+                  </div>
                 </Alert>
               )}
               {lowStockCount === 0 &&
                 Number(summary?.replenishmentNeeded) === 0 &&
+                Number(summary.pendingOrders) === 0 &&
                 Number(summary.pendingDeliveries) === 0 &&
                 Number(summary.openMaterialIssues) === 0 &&
                 Number(summary.pendingProcurement) === 0 && (
@@ -819,15 +982,17 @@ export default function DashboardPage() {
             </div>
           </div>
 
-          <div className="mt-6 grid gap-6 lg:grid-cols-2">
-            <article className="rounded-xl bg-white p-6 shadow">
-              <h3 className="text-lg font-semibold text-slate-800 mb-4">
-                Recent low stock items
-              </h3>
+          <div className="mt-6">
+            <CollapsibleSection title="Recent low stock items">
+              {sectionErrors.lowStock && (
+                <Alert type="error" className="mb-3">
+                  {sectionErrors.lowStock}
+                </Alert>
+              )}
               <Table
                 columns={lowStockColumns}
                 data={lowStock}
-                rowKey="productId"
+                rowKey="inventoryId"
                 loading={loadingLowStock}
                 striped
                 pagination={{
@@ -843,13 +1008,18 @@ export default function DashboardPage() {
                   pageSize: pageSize,
                   onPageChange: setLowStockPage,
                 }}
-               emptyMessage="No low stock items"
-             />
-            </article>
-            <article className="rounded-xl bg-white p-6 shadow">
-              <h3 className="text-lg font-semibold text-slate-800 mb-4">
-                Pending orders
-              </h3>
+                emptyMessage="No low stock items"
+              />
+            </CollapsibleSection>
+          </div>
+
+          <div className="mt-2">
+            <CollapsibleSection title="Pending orders">
+              {sectionErrors.orders && (
+                <Alert type="error" className="mb-3">
+                  {sectionErrors.orders}
+                </Alert>
+              )}
               <Table
                 columns={pendingOrdersColumns}
                 data={pendingOrders}
@@ -871,14 +1041,16 @@ export default function DashboardPage() {
                   onPageChange: setPendingOrdersPage,
                 }}
               />
-            </article>
+            </CollapsibleSection>
           </div>
 
-          <div className="mt-6 grid gap-6 lg:grid-cols-2">
-            <article className="rounded-xl bg-white p-6 shadow">
-              <h3 className="text-lg font-semibold text-slate-800 mb-4">
-                Outstanding balances
-              </h3>
+          <div className="mt-2">
+            <CollapsibleSection title="Outstanding balances">
+              {sectionErrors.balances && (
+                <Alert type="error" className="mb-3">
+                  {sectionErrors.balances}
+                </Alert>
+              )}
               <Table
                 columns={balancesColumns}
                 data={balances}
@@ -900,11 +1072,16 @@ export default function DashboardPage() {
                 }}
                 emptyMessage="No outstanding balances"
               />
-            </article>
-            <article className="rounded-xl bg-white p-6 shadow">
-              <h3 className="text-lg font-semibold text-slate-800 mb-4">
-                Pending deliveries
-              </h3>
+            </CollapsibleSection>
+          </div>
+
+          <div className="mt-2">
+            <CollapsibleSection title="Pending deliveries">
+              {sectionErrors.deliveries && (
+                <Alert type="error" className="mb-3">
+                  {sectionErrors.deliveries}
+                </Alert>
+              )}
               <Table
                 columns={deliveriesColumns}
                 data={deliveries}
@@ -926,74 +1103,84 @@ export default function DashboardPage() {
                 }}
                 emptyMessage="No pending deliveries"
               />
-            </article>
+            </CollapsibleSection>
           </div>
 
-          <div className="mt-6 rounded-xl bg-white p-6 shadow">
-            <h3 className="text-lg font-semibold text-slate-800 mb-4">
-              Recent returns
-            </h3>
-            <Table
-              columns={returnsColumns}
-              data={recentReturns}
-              rowKey="returnId"
-              loading={loadingReturns}
-              striped
-              pagination={{
-                currentPage: returnsPage,
-                totalPages: Math.max(
-                  1,
-                  Number(pagination.returns?.totalPages) || 1,
-                ),
-                totalItems: Math.max(
-                  0,
-                  Number(pagination.returns?.totalItems) || 0,
-                ),
-                pageSize: pageSize,
-                onPageChange: setReturnsPage,
+          <div className="mt-2">
+            <CollapsibleSection title="Recent returns" defaultOpen={false}>
+              {sectionErrors.returns && (
+                <Alert type="error" className="mb-3">
+                  {sectionErrors.returns}
+                </Alert>
+              )}
+              <Table
+                columns={returnsColumns}
+                data={recentReturns}
+                rowKey="returnId"
+                loading={loadingReturns}
+                striped
+                pagination={{
+                  currentPage: returnsPage,
+                  totalPages: Math.max(
+                    1,
+                    Number(pagination.returns?.totalPages) || 1,
+                  ),
+                  totalItems: Math.max(
+                    0,
+                    Number(pagination.returns?.totalItems) || 0,
+                  ),
+                  pageSize: pageSize,
+                  onPageChange: setReturnsPage,
                 }}
                 emptyMessage="No recent returns"
               />
+            </CollapsibleSection>
           </div>
 
-          <div className="mt-6 rounded-xl bg-white p-6 shadow">
-            <h3 className="text-lg font-semibold text-slate-800 mb-4">
-              Forecast summary
-            </h3>
-            <Table
-              columns={forecastColumns}
-              data={forecasts}
-              rowKey="forecastId"
-              loading={loadingForecasts}
-              striped
-              pagination={{
-                currentPage: forecastsPage,
-                totalPages: Math.max(
-                  1,
-                  Number(pagination.forecasts?.totalPages) || 1,
-                ),
-                totalItems: Math.max(
-                  0,
-                  Number(pagination.forecasts?.totalItems) || 0,
-                ),
-                pageSize: pageSize,
-                onPageChange: setForecastsPage,
+          <div className="mt-2">
+            <CollapsibleSection title="Forecast summary" defaultOpen={false}>
+              {sectionErrors.forecasts && (
+                <Alert type="error" className="mb-3">
+                  {sectionErrors.forecasts}
+                </Alert>
+              )}
+              <Table
+                columns={forecastColumns}
+                data={forecasts}
+                rowKey="forecastId"
+                loading={loadingForecasts}
+                striped
+                pagination={{
+                  currentPage: forecastsPage,
+                  totalPages: Math.max(
+                    1,
+                    Number(pagination.forecasts?.totalPages) || 1,
+                  ),
+                  totalItems: Math.max(
+                    0,
+                    Number(pagination.forecasts?.totalItems) || 0,
+                  ),
+                  pageSize: pageSize,
+                  onPageChange: setForecastsPage,
                 }}
                 emptyMessage="No forecast data available"
               />
+            </CollapsibleSection>
           </div>
 
-          <div className="mt-6 rounded-xl bg-white p-6 shadow">
-            <h3 className="text-lg font-semibold text-slate-800 mb-4">
-              Open material issues
-            </h3>
-            <Table
-              columns={materialIssuesColumns}
-              data={materialIssues}
-              rowKey="issueId"
-              striped
-              emptyMessage="No open material issues"
-            />
+          <div className="mt-2">
+            <CollapsibleSection
+              title="Open material issues"
+              defaultOpen={false}
+            >
+              <Table
+                columns={materialIssuesColumns}
+                data={materialIssues}
+                rowKey="issueId"
+                striped
+                emptyMessage="No open material issues"
+              />
+            </CollapsibleSection>
           </div>
         </>
       )}

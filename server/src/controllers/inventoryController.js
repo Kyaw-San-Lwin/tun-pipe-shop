@@ -558,6 +558,9 @@ export async function adjustInventory(req, res, next) {
     if (error.stockError) {
       return res.status(400).json({ message: error.message });
     }
+    if (["ER_LOCK_DEADLOCK", "ER_LOCK_WAIT_TIMEOUT"].includes(error.code)) {
+      return res.status(503).json({ message: "Transfer was rolled back because of database contention. Retry only after checking the current stock levels." });
+    }
     return next(error);
   } finally {
     connection.release();

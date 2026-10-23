@@ -13,7 +13,7 @@ import { validateRegistration } from "../src/controllers/authController.js";
 import { validatePricingRule } from "../src/controllers/pricingController.js";
 import { validateCustomer } from "../src/controllers/customerController.js";
 import { validateSupplier } from "../src/controllers/supplierController.js";
-import { validateSale, saleTotal } from "../src/controllers/saleController.js";
+import { validateSale, saleTotal, buildSaleMovementReasonPatterns, matchesSaleMovementReason } from "../src/controllers/saleController.js";
 
 describe("calculateStockStatus", () => {
   it("returns 'Out of Stock' when quantity is 0", () => {
@@ -248,16 +248,12 @@ describe("validateCustomer", () => {
     assert.strictEqual(validateCustomer({ customerName: "Test", phone: "123", customerType: "Invalid" }), "Customer type must be Retail or Wholesale.");
   });
 
-  it("rejects negative creditLimit", () => {
-    assert.strictEqual(validateCustomer({ customerName: "Test", phone: "123", creditLimit: -1 }), "Credit limit cannot be negative.");
-  });
-
   it("validates status", () => {
     assert.strictEqual(validateCustomer({ customerName: "Test", phone: "123", status: "Invalid" }), "Status must be Active or Inactive.");
   });
 
   it("accepts valid data", () => {
-    assert.strictEqual(validateCustomer({ customerName: "Test", phone: "123", customerType: "Wholesale", creditLimit: 5000, status: "Active" }), null);
+    assert.strictEqual(validateCustomer({ customerName: "Test", phone: "123", customerType: "Wholesale", status: "Active" }), null);
     assert.strictEqual(validateCustomer({ customerName: "Test", phone: "123", customerType: "Retail", status: "Active" }), null);
   });
 });
@@ -326,5 +322,71 @@ describe("saleTotal", () => {
 
   it("ignores a non-numeric discount", () => {
     assert.strictEqual(saleTotal(items, "abc"), 350);
+  });
+});
+
+describe("buildSaleMovementReasonPatterns", () => {
+  it("returns empty array for invalid saleId", () => {
+    assert.deepStrictEqual(buildSaleMovementReasonPatterns(null), []);
+    assert.deepStrictEqual(buildSaleMovementReasonPatterns(0), []);
+    assert.deepStrictEqual(buildSaleMovementReasonPatterns("abc"), []);
+  });
+
+  it("returns all four reason patterns for a valid saleId", () => {
+    const patterns = buildSaleMovementReasonPatterns(42);
+    assert.deepStrictEqual(patterns, [
+      "Sale #42",
+      "Fulfilment for sale #42",
+      "Fulfilment for WS-42",
+      "Fulfilment for RS-42",
+    ]);
+  });
+
+  it("accepts numeric string saleId", () => {
+    const patterns = buildSaleMovementReasonPatterns("7");
+    assert.strictEqual(patterns[0], "Sale #7");
+    assert.strictEqual(patterns[1], "Fulfilment for sale #7");
+  });
+});
+
+describe("matchesSaleMovementReason", () => {
+  const saleId = 123;
+
+  it("matches legacy 'Sale #ID' reason", () => {
+    assert.strictEqual(matchesSaleMovementReason("Sale #123", saleId), true);
+  });
+
+  it("matches server default 'Fulfilment for sale #ID' reason", () => {
+    assert.strictEqual(matchesSaleMovementReason("Fulfilment for sale #123", saleId), true);
+  });
+
+  it("matches client wholesale 'Fulfilment for WS-ID' reason", () => {
+    assert.strictEqual(matchesSaleMovementReason("Fulfilment for WS-123", saleId), true);
+  });
+
+  it("matches client wholesale 'Fulfilment for WS-ID' with suffix", () => {
+    assert.strictEqual(matchesSaleMovementReason("Fulfilment for WS-123 partial", saleId), true);
+  });
+
+  it("matches client retail 'Fulfilment for RS-ID' reason", () => {
+    assert.strictEqual(matchesSaleMovementReason("Fulfilment for RS-123", saleId), true);
+  });
+
+  it("does NOT match a different sale's reason", () => {
+    assert.strictEqual(matchesSaleMovementReason("Sale #456", saleId), false);
+    assert.strictEqual(matchesSaleMovementReason("Fulfilment for sale #456", saleId), false);
+    assert.strictEqual(matchesSaleMovementReason("Fulfilment for WS-456", saleId), false);
+    assert.strictEqual(matchesSaleMovementReason("Fulfilment for RS-456", saleId), false);
+  });
+
+  it("returns false for null/undefined reason", () => {
+    assert.strictEqual(matchesSaleMovementReason(null, saleId), false);
+    assert.strictEqual(matchesSaleMovementReason(undefined, saleId), false);
+    assert.strictEqual(matchesSaleMovementReason("", saleId), false);
+  });
+
+  it("returns false for invalid saleId", () => {
+    assert.strictEqual(matchesSaleMovementReason("Sale #123", null), false);
+    assert.strictEqual(matchesSaleMovementReason("Sale #123", 0), false);
   });
 });

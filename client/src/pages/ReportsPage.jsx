@@ -1029,34 +1029,35 @@ function ReportFilters({
   );
 }
 
-function ReportResults({ reportId, result, onExport }) {
+function ReportResults({ reportId, result, onExport, onPageChange, onPageSizeChange }) {
   const config = reportConfig[reportId];
   const dataKey = config?.dataKey;
   const fullData = useMemo(() => result?.[dataKey] || [], [result, dataKey]);
-  const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize, setPageSize] = useState(25);
+  const [localPage, setLocalPage] = useState(1);
+  const [localPageSize, setLocalPageSize] = useState(25);
   const summary = result?.summary || null;
   const reportFilters = result?.filters || {};
   const generatedAt = result?.generatedAt;
   const columns = getColumns(reportId);
   const rowKey = getRowKey(reportId);
 
-  const totalItems = fullData.length;
-  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
-  const paginatedData = fullData.slice(
-    (currentPage - 1) * pageSize,
-    currentPage * pageSize,
-  );
+  const serverPagination = reportId === "sales" ? result?.pagination : null;
+  const currentPage = serverPagination?.currentPage ?? localPage;
+  const pageSize = serverPagination?.pageSize ?? localPageSize;
+  const totalItems = serverPagination?.totalItems ?? fullData.length;
+  const totalPages = serverPagination?.totalPages ?? Math.max(1, Math.ceil(totalItems / pageSize));
+  const paginatedData = serverPagination ? fullData : fullData.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+  const chartData = reportId === "sales" && result?.dailyTotals?.length ? result.dailyTotals : fullData;
 
   const chartRef = useRef(null);
 
   useEffect(() => {
-    if (!chartRef.current || fullData.length === 0) return;
-    const chartConfig = buildChartConfig(reportId, fullData);
+    if (!chartRef.current || chartData.length === 0) return;
+    const chartConfig = buildChartConfig(reportId, chartData);
     if (!chartConfig) return;
     const chart = new Chart(chartRef.current, chartConfig);
     return () => chart.destroy();
-  }, [chartRef, fullData, reportId]);
+  }, [chartRef, chartData, reportId]);
 
   if (!config) return null;
 
@@ -1069,7 +1070,7 @@ function ReportResults({ reportId, result, onExport }) {
     <div className="mt-6 rounded-xl bg-white p-6 shadow">
       <div className="mb-4 flex items-center justify-between">
         <h3 className="text-lg font-semibold text-slate-800">{config.label}</h3>
-        {fullData.length > 0 && (
+        {totalItems > 0 && (
           <Button variant="secondary" size="sm" onClick={onExport}>
             Export CSV
           </Button>
@@ -1109,7 +1110,7 @@ function ReportResults({ reportId, result, onExport }) {
         </div>
       )}
 
-      {fullData.length > 0 && (
+      {chartData.length > 0 && (
         <div className="mb-6 h-64 w-full">
           <canvas ref={chartRef} aria-label={`${config.label} chart`} />
         </div>
@@ -1132,8 +1133,8 @@ function ReportResults({ reportId, result, onExport }) {
             totalItems,
             pageSize,
             pageSizeOptions: [10, 25, 50],
-            onPageChange: setCurrentPage,
-            onPageSizeChange: setPageSize,
+            onPageChange: onPageChange || setLocalPage,
+            onPageSizeChange: onPageSizeChange || ((size) => { setLocalPageSize(size); setLocalPage(1); }),
           }}
         />
       )}
@@ -1148,10 +1149,11 @@ export default function ReportsPage() {
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
+  const [salesPageSize, setSalesPageSize] = useState(25);
 
   const canGenerate = selectedReport !== null;
 
-  async function generateReport() {
+  async function generateReport(requestedPage = 1, requestedPageSize = salesPageSize) {
     if (!selectedReport) return;
     setGenerating(true);
     setError("");
@@ -1163,6 +1165,10 @@ export default function ReportsPage() {
         params.set(key, value);
       }
     });
+    if (selectedReport === "sales") {
+      params.set("page", String(requestedPage));
+      params.set("pageSize", String(requestedPageSize));
+    }
 
     try {
       const response = await apiRequest(
@@ -1172,9 +1178,14 @@ export default function ReportsPage() {
       setResult({
         [dataKey]: response[dataKey] || [],
         summary: response.summary || null,
+        pagination: response.pagination || null,
+        dailyTotals: response.dailyTotals || null,
         filters: { ...filters },
         generatedAt: new Date().toISOString(),
       });
+      if (selectedReport === "sales") {
+        setSalesPageSize(response.pagination?.pageSize ?? requestedPageSize);
+      }
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -1186,10 +1197,23 @@ export default function ReportsPage() {
     setFilters({});
   }
 
-  function handleExport() {
+  async function handleExport() {
     if (!result || !selectedReport) return;
     const dataKey = reportConfig[selectedReport].dataKey;
-    const data = result[dataKey] || [];
+    let data = result[dataKey] || [];
+    if (selectedReport === "sales" && result.pagination) {
+      const params = new URLSearchParams();
+      Object.entries(result.filters || {}).forEach(([key, value]) => {
+        if (value !== "" && value !== null && value !== undefined) params.set(key, value);
+      });
+      try {
+        const response = await apiRequest(`/reports/sales?${params.toString()}`);
+        data = response.sales || [];
+      } catch (requestError) {
+        setError(requestError.message);
+        return;
+      }
+    }
     const columns = getColumns(selectedReport);
     const headers = columns.map((c) => c.header);
     const rows = data.map((row) =>
@@ -1288,6 +1312,8 @@ export default function ReportsPage() {
               reportId={selectedReport}
               result={result}
               onExport={handleExport}
+              onPageChange={selectedReport === "sales" ? (page) => generateReport(page, salesPageSize) : undefined}
+              onPageSizeChange={selectedReport === "sales" ? (size) => { setSalesPageSize(size); generateReport(1, size); } : undefined}
             />
           )}
 

@@ -1,9 +1,26 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiRequest } from "../api/client";
-import { Button, Modal, StatusBadge, Alert, LoadingState, EmptyState, ConfirmationDialog, Input, Select, PageHeader } from "../components";
+import {
+  Button,
+  Modal,
+  StatusBadge,
+  Alert,
+  LoadingState,
+  EmptyState,
+  ConfirmationDialog,
+  Input,
+  Select,
+  PageHeader,
+} from "../components";
 
-const blankCustomer = { customerName: "", phone: "", deliveryAddress: "", customerType: "Retail", creditLimit: "", status: "Active" };
+const blankCustomer = {
+  customerName: "",
+  phone: "",
+  deliveryAddress: "",
+  customerType: "Retail",
+  status: "Active",
+};
 
 function CustomerModal({ customer, onClose, onSave }) {
   const [form, setForm] = useState(customer || blankCustomer);
@@ -21,8 +38,17 @@ function CustomerModal({ customer, onClose, onSave }) {
       size="lg"
       actions={
         <>
-          <Button variant="secondary" size="sm" onClick={onClose}>Cancel</Button>
-          <Button type="submit" variant="primary" size="sm" form="customer-form">Save</Button>
+          <Button variant="secondary" size="sm" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            type="submit"
+            variant="primary"
+            size="sm"
+            form="customer-form"
+          >
+            Save
+          </Button>
         </>
       }
     >
@@ -30,7 +56,9 @@ function CustomerModal({ customer, onClose, onSave }) {
         <Input
           label="Customer name"
           value={form.customerName}
-          onChange={(event) => setForm({ ...form, customerName: event.target.value })}
+          onChange={(event) =>
+            setForm({ ...form, customerName: event.target.value })
+          }
           required
           containerClassName="mb-0"
         />
@@ -45,35 +73,33 @@ function CustomerModal({ customer, onClose, onSave }) {
           Delivery address
           <textarea
             value={form.deliveryAddress || ""}
-            onChange={(event) => setForm({ ...form, deliveryAddress: event.target.value })}
+            onChange={(event) =>
+              setForm({ ...form, deliveryAddress: event.target.value })
+            }
             className="input mt-1"
             rows="3"
           />
         </label>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Select
-            label="Customer type"
-            value={form.customerType}
-            onChange={(event) => setForm({ ...form, customerType: event.target.value })}
-            options={[{ value: "Retail", label: "Retail" }, { value: "Wholesale", label: "Wholesale" }]}
-            containerClassName="mb-0"
-          />
-          <Input
-            label="Credit limit (MMK)"
-            type="number"
-            min="0"
-            step="0.01"
-            value={form.creditLimit === null || form.creditLimit === undefined ? "" : form.creditLimit}
-            onChange={(event) => setForm({ ...form, creditLimit: event.target.value })}
-            placeholder="Leave blank for no limit"
-            containerClassName="mb-0"
-          />
-        </div>
+        <Select
+          label="Customer type"
+          value={form.customerType}
+          onChange={(event) =>
+            setForm({ ...form, customerType: event.target.value })
+          }
+          options={[
+            { value: "Retail", label: "Retail" },
+            { value: "Wholesale", label: "Wholesale" },
+          ]}
+          containerClassName="mb-0"
+        />
         <Select
           label="Status"
           value={form.status}
           onChange={(event) => setForm({ ...form, status: event.target.value })}
-          options={[{ value: "Active", label: "Active" }, { value: "Inactive", label: "Inactive" }]}
+          options={[
+            { value: "Active", label: "Active" },
+            { value: "Inactive", label: "Inactive" },
+          ]}
           containerClassName="mb-0"
         />
       </form>
@@ -92,7 +118,12 @@ export default function CustomersPage() {
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [confirmConfig, setConfirmConfig] = useState({ title: "", message: "", destructive: false, onConfirm: null });
+  const [confirmConfig, setConfirmConfig] = useState({
+    title: "",
+    message: "",
+    destructive: false,
+    onConfirm: null,
+  });
 
   async function load() {
     setLoading(true);
@@ -118,15 +149,26 @@ export default function CustomersPage() {
     if (typeFilter) params.set("customerType", typeFilter);
     if (search) params.set("search", search);
     apiRequest(`/customers?${params.toString()}`)
-      .then((data) => { if (active) setCustomers(data.customers); })
-      .catch((requestError) => { if (active) setError(requestError.message); })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
+      .then((data) => {
+        if (active) setCustomers(data.customers);
+      })
+      .catch((requestError) => {
+        if (active) setError(requestError.message);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [search, statusFilter, typeFilter]);
 
   async function save(form) {
     try {
-      await apiRequest(selected ? `/customers/${selected.customerId}` : "/customers", { method: selected ? "PUT" : "POST", body: JSON.stringify(form) });
+      await apiRequest(
+        selected ? `/customers/${selected.customerId}` : "/customers",
+        { method: selected ? "PUT" : "POST", body: JSON.stringify(form) },
+      );
       setMessage(`Customer ${selected ? "updated" : "created"}.`);
       setOpen(false);
       setSelected(null);
@@ -143,7 +185,10 @@ export default function CustomersPage() {
       destructive: status === "Inactive",
       onConfirm: async () => {
         try {
-          await apiRequest(`/customers/${customer.customerId}/status`, { method: "PATCH", body: JSON.stringify({ status }) });
+          await apiRequest(`/customers/${customer.customerId}/status`, {
+            method: "PATCH",
+            body: JSON.stringify({ status }),
+          });
           setMessage("Customer status updated.");
           await load();
         } catch (requestError) {
@@ -163,24 +208,44 @@ export default function CustomersPage() {
     closeConfirm();
   }
 
-  function formatCredit(value) {
-    if (value === null || value === undefined || value === "") return "—";
-    return `${Number(value).toLocaleString("en-MM")} MMK`;
-  }
-
   return (
     <section>
       <PageHeader
         title="Customers"
         description="Manage customer information and transaction history."
       >
-        <Button type="button" variant="primary" onClick={() => { setSelected(null); setOpen(true); }}>
+        <Button
+          type="button"
+          variant="primary"
+          onClick={() => {
+            setSelected(null);
+            setOpen(true);
+          }}
+        >
           + Add Customer
         </Button>
       </PageHeader>
 
-      {message && <Alert type="success" dismissible onDismiss={() => setMessage("")} className="mt-4">{message}</Alert>}
-      {error && <Alert type="error" dismissible onDismiss={() => setError("")} className="mt-4">{error}</Alert>}
+      {message && (
+        <Alert
+          type="success"
+          dismissible
+          onDismiss={() => setMessage("")}
+          className="mt-4"
+        >
+          {message}
+        </Alert>
+      )}
+      {error && (
+        <Alert
+          type="error"
+          dismissible
+          onDismiss={() => setError("")}
+          className="mt-4"
+        >
+          {error}
+        </Alert>
+      )}
 
       <div className="mt-6 grid gap-3 rounded-xl bg-white p-4 shadow md:grid-cols-3">
         <Input
@@ -213,27 +278,58 @@ export default function CustomersPage() {
 
       <div className="mt-6 overflow-x-auto rounded-xl bg-white shadow">
         {loading && <LoadingState text="Loading customers..." />}
-        {!loading && customers.length === 0 && <EmptyState title="No customers found" description="Add your first customer." />}
+        {!loading && customers.length === 0 && (
+          <EmptyState
+            title="No customers found"
+            description="Add your first customer."
+          />
+        )}
         {!loading && customers.length > 0 && (
           <table className="w-full min-w-[800px] text-left">
             <thead className="bg-slate-50 text-sm text-slate-600">
-              <tr><th className="px-6 py-4">Name</th><th className="px-6 py-4">Phone</th><th className="px-6 py-4">Type</th><th className="px-6 py-4">Credit Limit</th><th className="px-6 py-4">Status</th><th className="px-6 py-4">Actions</th></tr>
+              <tr>
+                <th className="px-6 py-4">Name</th>
+                <th className="px-6 py-4">Phone</th>
+                <th className="px-6 py-4">Type</th>
+                <th className="px-6 py-4">Status</th>
+                <th className="px-6 py-4">Actions</th>
+              </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 text-slate-700">
               {customers.map((customer) => (
                 <tr key={customer.customerId}>
                   <td className="px-6 py-4">
-                    <Link to={`/customers/${customer.customerId}`} className="font-medium text-blue-600 hover:underline">
+                    <Link
+                      to={`/customers/${customer.customerId}`}
+                      className="font-medium text-blue-600 hover:underline"
+                    >
                       {customer.customerName}
                     </Link>
                   </td>
                   <td className="px-6 py-4">{customer.phone}</td>
                   <td className="px-6 py-4">{customer.customerType}</td>
-                  <td className="px-6 py-4">{formatCredit(customer.creditLimit)}</td>
-                  <td className="px-6 py-4"><StatusBadge status={customer.status} /></td>
                   <td className="px-6 py-4">
-                    <Button variant="ghost" size="sm" className="mr-2" onClick={() => { setSelected(customer); setOpen(true); }}>Edit</Button>
-                    <Button variant="destructive" size="sm" onClick={() => toggle(customer)}>{customer.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                    <StatusBadge status={customer.status} />
+                  </td>
+                  <td className="px-6 py-4">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="mr-2"
+                      onClick={() => {
+                        setSelected(customer);
+                        setOpen(true);
+                      }}
+                    >
+                      Edit
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      onClick={() => toggle(customer)}
+                    >
+                      {customer.status === "Active" ? "Deactivate" : "Activate"}
+                    </Button>
                   </td>
                 </tr>
               ))}
@@ -242,7 +338,16 @@ export default function CustomersPage() {
         )}
       </div>
 
-      {open && <CustomerModal customer={selected} onClose={() => { setOpen(false); setSelected(null); }} onSave={save} />}
+      {open && (
+        <CustomerModal
+          customer={selected}
+          onClose={() => {
+            setOpen(false);
+            setSelected(null);
+          }}
+          onSave={save}
+        />
+      )}
 
       <ConfirmationDialog
         isOpen={confirmOpen}

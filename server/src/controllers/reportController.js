@@ -9,6 +9,16 @@ function positiveId(value) {
 export async function salesReport(req, res, next) {
   try {
     const { startDate, endDate, saleType, customerId, status, search = "" } = req.query;
+    const paginated = req.query.page !== undefined || req.query.pageSize !== undefined;
+    let page = 1;
+    let pageSize = 25;
+    if (paginated) {
+      page = Number(req.query.page ?? 1);
+      pageSize = Number(req.query.pageSize ?? 25);
+      if (!Number.isInteger(page) || page < 1 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
+        return res.status(400).json({ message: "Page must be positive and pageSize must be between 1 and 100." });
+      }
+    }
     const conditions = [];
     const values = [];
 
@@ -47,17 +57,36 @@ export async function salesReport(req, res, next) {
        JOIN user u ON u.userId = s.userId
        LEFT JOIN customer c ON c.customerId = s.customerId
        ${where}
-       ORDER BY s.saleDate DESC, s.saleId DESC`,
-      values,
+       ORDER BY s.saleDate DESC, s.saleId DESC
+       ${paginated ? "LIMIT ? OFFSET ?" : ""}`,
+      paginated ? [...values, pageSize, (page - 1) * pageSize] : values,
     );
     const [[totals]] = await pool.execute(
-      `SELECT COUNT(*) AS totalCount, COALESCE(SUM(totalAmount), 0) AS totalAmount
-       FROM sale s
+      `SELECT COUNT(*) AS totalCount, COALESCE(SUM(s.totalAmount), 0) AS totalAmount
+       FROM sale s JOIN user u ON u.userId = s.userId
        LEFT JOIN customer c ON c.customerId = s.customerId
        ${where}`,
       values,
     );
-    return res.json({ sales: rows, summary: { totalCount: Number(totals.totalCount), totalAmount: Number(totals.totalAmount) } });
+    const response = { sales: rows, summary: { totalCount: Number(totals.totalCount), totalAmount: Number(totals.totalAmount) } };
+    if (paginated) {
+      const [dailyTotals] = await pool.execute(
+        `SELECT DATE(s.saleDate) AS saleDate, COALESCE(SUM(s.totalAmount), 0) AS totalAmount
+         FROM sale s JOIN user u ON u.userId = s.userId
+         LEFT JOIN customer c ON c.customerId = s.customerId ${where}
+         GROUP BY DATE(s.saleDate) ORDER BY DATE(s.saleDate)`,
+        values,
+      );
+      response.pagination = {
+        currentPage: page,
+        pageSize,
+        totalItems: Number(totals.totalCount),
+        totalPages: Math.ceil(Number(totals.totalCount) / pageSize),
+        maximumPageSize: 100,
+      };
+      response.dailyTotals = dailyTotals.map((row) => ({ saleDate: row.saleDate, totalAmount: Number(row.totalAmount) }));
+    }
+    return res.json(response);
   } catch (error) {
     return next(error);
   }

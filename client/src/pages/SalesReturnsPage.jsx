@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api/client";
 import { Button, Modal, StatusBadge, Alert, LoadingState, EmptyState, Input, Select, PageHeader } from "../components";
+import { checkoutIdempotencyKey, clearCheckoutIdempotencyKey } from "../utils/idempotency";
 
 function SalesReturnModal({ sale, onClose, onSave, products }) {
   const [items, setItems] = useState(sale ? sale.items.map((item) => ({
@@ -58,7 +59,6 @@ function SalesReturnModal({ sale, onClose, onSave, products }) {
     setError("");
     onSave({
       saleId: sale.saleId,
-      returnDate: new Date().toISOString().slice(0, 19).replace('T', ' '),
       reason: reason.trim() || null,
       totalAmount,
       items: items.map((item) => ({
@@ -298,6 +298,7 @@ function ReturnFormModal({ saleId, products, onClose, onSave }) {
 }
 
 export default function SalesReturnsPage() {
+  const returnKeyRef = useRef(null);
   const [returns, setReturns] = useState([]);
   const [sales, setSales] = useState([]);
   const [products, setProducts] = useState([]);
@@ -354,7 +355,9 @@ export default function SalesReturnsPage() {
 
   async function createReturn(payload) {
     try {
-      const data = await apiRequest("/sales-returns", { method: "POST", body: JSON.stringify(payload) });
+      const idempotencyKey = checkoutIdempotencyKey(returnKeyRef, payload, "sales-return");
+      const data = await apiRequest("/sales-returns", { method: "POST", headers: { "Idempotency-Key": idempotencyKey }, body: JSON.stringify(payload) });
+      clearCheckoutIdempotencyKey(returnKeyRef, "sales-return");
       setMessage(`Sales return #${data.returnId} created. Total: ${Number(data.totalAmount).toLocaleString("en-MM")} MMK`);
       setSelectedReturnId(null);
       await load();

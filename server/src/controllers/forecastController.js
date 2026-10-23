@@ -2,6 +2,7 @@ import { spawn } from "child_process";
 import pool from "../config/db.js";
 import path from "path";
 import { fileURLToPath } from "url";
+import { getMyanmarDateISO } from "../utils/dateUtils.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FORECASTING_DIR = path.join(__dirname, "..", "..", "forecasting");
@@ -213,7 +214,7 @@ async function computeForecastsJS(productId, forecastPeriod, models) {
 
   return {
     success: true,
-    forecastDate: new Date().toISOString().split("T")[0],
+    forecastDate: getMyanmarDateISO(),
     results,
   };
 }
@@ -248,7 +249,7 @@ export async function runForecast(req, res, next) {
 
     if (!result.success) {
       await connection.beginTransaction();
-      const forecastDate = result.forecastDate || new Date().toISOString().split("T")[0];
+      const forecastDate = result.forecastDate || getMyanmarDateISO();
       for (const model of models) {
         await connection.execute(
           `INSERT INTO forecast (productId, forecastDate, forecastPeriod, modelName, predictedValue, mae, rmse, forecastStatus, generatedBy)

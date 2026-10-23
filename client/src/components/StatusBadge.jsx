@@ -11,6 +11,7 @@ const statusConfig = {
     Requested: { class: "badge-amber", text: "Requested" },
     Approved: { class: "badge-blue", text: "Approved" },
     Fulfilled: { class: "badge-green", text: "Fulfilled" },
+     "Partially Fulfilled": { class: "badge-cyan", text: "Partially Fulfilled" },
     Rejected: { class: "badge-red", text: "Rejected" },
     "In Transit": { class: "badge-amber", text: "In Transit" },
     Delivered: { class: "badge-green", text: "Delivered" },
@@ -61,15 +62,20 @@ const statusConfig = {
      Completed: { class: "badge-green", text: "Completed" },
      Cancelled: { class: "badge-slate", text: "Cancelled" },
    },
-   material: {
-     Pending: { class: "badge-blue", text: "Pending" },
-     Issued: { class: "badge-amber", text: "Issued" },
-     Open: { class: "badge-amber", text: "Open" },
-     "Partially Returned": { class: "badge-cyan", text: "Partially Returned" },
-     Returned: { class: "badge-green", text: "Returned" },
-     Closed: { class: "badge-slate", text: "Closed" },
-   },
- };
+material: {
+      Pending: { class: "badge-blue", text: "Pending" },
+      Issued: { class: "badge-amber", text: "Issued" },
+      Open: { class: "badge-amber", text: "Open" },
+      "Partially Returned": { class: "badge-cyan", text: "Partially Returned" },
+      Returned: { class: "badge-green", text: "Returned" },
+      Closed: { class: "badge-slate", text: "Closed" },
+    },
+    fulfilment: {
+      Pending: { class: "badge-blue", text: "Pending" },
+      "Partially Fulfilled": { class: "badge-cyan", text: "Partially Fulfilled" },
+      Fulfilled: { class: "badge-green", text: "Fulfilled" },
+    },
+  };
 
 export default function StatusBadge({ status, type = "status", className = "" }) {
   const typeMap = statusConfig[type] || statusConfig.status;

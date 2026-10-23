@@ -4,35 +4,37 @@ function positiveId(value) {
   return Number.isInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 }
 
-export async function getOutstandingBalance(customerId) {
+export async function getOutstandingBalance(customerId, connection) {
   const id = positiveId(customerId);
   if (!id) return 0;
 
-  const [[row]] = await pool.execute(
+  const db = connection || pool;
+  const lockClause = connection ? " FOR UPDATE" : "";
+  const [[row]] = await db.execute(
     `SELECT 
        COALESCE(sales.total, 0) AS salesTotal,
        COALESCE(payments.total, 0) AS paymentsTotal,
        COALESCE(returns.total, 0) AS returnsTotal
      FROM customer c
      LEFT JOIN (
-       SELECT customerId, COALESCE(SUM(totalAmount), 0) AS total
-       FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed'
-       GROUP BY customerId
-     ) sales ON sales.customerId = c.customerId
-LEFT JOIN (
+        SELECT customerId, COALESCE(SUM(totalAmount), 0) AS total
+        FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed'
+        GROUP BY customerId
+      ) sales ON sales.customerId = c.customerId
+ LEFT JOIN (
         SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS total
         FROM payment p
         WHERE p.status = 'Completed'
         GROUP BY p.customerId
       ) payments ON payments.customerId = c.customerId
      LEFT JOIN (
-       SELECT s.customerId, COALESCE(SUM(sr.totalAmount), 0) AS total
-       FROM sales_return sr
-       JOIN sale s ON s.saleId = sr.saleId
-       WHERE sr.status = 'Completed'
-       GROUP BY s.customerId
-     ) returns ON returns.customerId = c.customerId
-     WHERE c.customerId = ?`,
+        SELECT s.customerId, COALESCE(SUM(sr.totalAmount), 0) AS total
+        FROM sales_return sr
+        JOIN sale s ON s.saleId = sr.saleId
+        WHERE sr.status = 'Completed'
+        GROUP BY s.customerId
+      ) returns ON returns.customerId = c.customerId
+     WHERE c.customerId = ?${lockClause}`,
     [id],
   );
 
@@ -45,7 +47,7 @@ export async function getCustomerSummary(customerId) {
   if (!id) return null;
 
   const [[customer]] = await pool.execute(
-    "SELECT customerId, customerName, phone, deliveryAddress, customerType, creditLimit, status, createdAt FROM customer WHERE customerId = ?",
+    "SELECT customerId, customerName, phone, deliveryAddress, customerType, status, createdAt FROM customer WHERE customerId = ?",
     [id],
   );
   if (!customer) return null;
@@ -87,9 +89,8 @@ export async function getCustomerSummary(customerId) {
     customerName: customer.customerName,
     phone: customer.phone,
     deliveryAddress: customer.deliveryAddress,
-    customerType: customer.customerType,
-    creditLimit: Number(customer.creditLimit || 0),
-    status: customer.status,
+     customerType: customer.customerType,
+     status: customer.status,
     createdAt: customer.createdAt,
     customerOutstandingBalance: outstanding,
     lastPurchaseDate: lastPurchase?.lastPurchaseDate || null,
@@ -159,7 +160,7 @@ export async function getPurchaseHistory(customerId, { limit = 25, offset = 0, s
       voucherTotal,
       paidToDate,
       voucherBalance,
-      paymentStatus: computePaymentStatus(voucherTotal, paidToDate),
+      paymentStatus: p.status === "Cancelled" ? "Cancelled" : computePaymentStatus(voucherTotal, paidToDate),
       // Historical customer-level snapshot at voucher creation time
       previousOutstanding: Number(p.previousOutstanding || 0),
       amountDue: Number(p.amountDue || 0),
@@ -260,7 +261,8 @@ export async function getOutstandingVouchers(customerId) {
   const [vouchers] = await pool.execute(
     `SELECT s.saleId, s.saleDate, s.totalAmount,
             COALESCE(allocations.paid, 0) AS paid,
-            s.totalAmount - COALESCE(allocations.paid, 0) AS outstanding,
+            COALESCE(returns.returned, 0) AS returned,
+            s.totalAmount - COALESCE(allocations.paid, 0) - COALESCE(returns.returned, 0) AS outstanding,
             s.status
      FROM sale s
      LEFT JOIN (
@@ -268,8 +270,12 @@ export async function getOutstandingVouchers(customerId) {
        FROM payment_allocation
        GROUP BY saleId
      ) allocations ON allocations.saleId = s.saleId
+     LEFT JOIN (
+       SELECT sr.saleId, COALESCE(SUM(sr.totalAmount), 0) AS returned
+       FROM sales_return sr WHERE sr.status = 'Completed' GROUP BY sr.saleId
+     ) returns ON returns.saleId = s.saleId
      WHERE s.customerId = ? AND s.saleType = 'Wholesale' AND s.status = 'Completed'
-       AND s.totalAmount > COALESCE(allocations.paid, 0)
+       AND s.totalAmount > COALESCE(allocations.paid, 0) + COALESCE(returns.returned, 0)
      ORDER BY s.saleDate ASC, s.saleId ASC`,
     [id],
   );
@@ -277,7 +283,7 @@ export async function getOutstandingVouchers(customerId) {
   return vouchers.map((v) => {
     const voucherTotal = Number(v.totalAmount);
     const paidToDate = Number(v.paid || 0);
-    const voucherBalance = Number((voucherTotal - paidToDate).toFixed(2));
+    const voucherBalance = Number((voucherTotal - paidToDate - Number(v.returned || 0)).toFixed(2));
     return {
       saleId: v.saleId,
       reference: `WS-${v.saleId}`,
@@ -427,7 +433,7 @@ export async function getVoucherPaymentBreakdown(saleId) {
     voucherTotal,
     paidToDate,
     voucherBalance,
-    paymentStatus: computePaymentStatus(voucherTotal, paidToDate),
+    paymentStatus: sale.status === "Cancelled" ? "Cancelled" : computePaymentStatus(voucherTotal, paidToDate),
     // Historical customer-level snapshot at voucher creation time
     previousOutstanding: Number(sale.previousOutstanding || 0),
     amountDue: Number(sale.amountDue || 0),
@@ -444,7 +450,7 @@ export async function getVoucherPaymentBreakdown(saleId) {
   };
 }
 
-function computePaymentStatus(total, paid) {
+export function computePaymentStatus(total, paid) {
   const sales = Number(total) || 0;
   const payments = Number(paid) || 0;
   const balance = sales - payments;

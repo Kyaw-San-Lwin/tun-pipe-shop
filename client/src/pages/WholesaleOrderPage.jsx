@@ -1,14 +1,17 @@
-import { useMemo, useRef, useState } from "react";
-import { useNavigate, Link } from "react-router-dom";
+import { useCallback, useMemo, useRef, useState, useEffect } from "react";
+import { useNavigate, useSearchParams, Link } from "react-router-dom";
 import { apiRequest } from "../api/client";
+import { checkoutIdempotencyKey, clearCheckoutIdempotencyKey } from "../utils/idempotency";
 import {
   Button, Alert, Input, Select, LoadingState, StepIndicator, ConfirmationDialog,
+  Pagination,
 } from "../components";
 import useSalesCatalog from "../hooks/useSalesCatalog";
 import {
-  formatCurrency, getSalesUnits, resolveUnitPrice, aggregateAvailabilityByUnit,
+  formatCurrency, getSalesUnits, resolveUnitPrice,
   formatSaleReference, sumItemsTotal, parseNumber, formatNumber,
 } from "../utils/salesHelpers";
+import { buildWholesaleLine, repriceWholesaleLines } from "../utils/wholesaleCatalog";
 
 const STEPS = [
   { label: "Customer", description: "Choose a wholesale customer" },
@@ -19,14 +22,28 @@ const STEPS = [
 ];
 
 export default function WholesaleOrderPage() {
+  const checkoutKeyRef = useRef(null);
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const preselectedCustomer = searchParams.get("customer");
+  const [productSearch, setProductSearch] = useState("");
+  const [debouncedProductSearch, setDebouncedProductSearch] = useState("");
+  const [productPage, setProductPage] = useState(1);
+  const [productPageSize, setProductPageSize] = useState(25);
+  const correctProductPage = useCallback((page) => setProductPage(page), []);
   const {
     products, unitsByProduct, pricingByProduct, customers: allCustomers, loading: catalogLoading,
-    error: catalogError, fetchAvailability, getAvailability,
-  } = useSalesCatalog({ customerType: "Wholesale" });
+    error: catalogError, fetchAvailability, getAvailability, pagination: productPagination,
+  } = useSalesCatalog({
+    customerType: "Wholesale",
+    search: debouncedProductSearch,
+    page: productPage,
+    pageSize: productPageSize,
+    onPageOutOfRange: correctProductPage,
+  });
 
   const [step, setStep] = useState(0);
-  const [customerId, setCustomerId] = useState("");
+  const [customerId, setCustomerId] = useState(preselectedCustomer || "");
   const [customerName, setCustomerName] = useState("");
   const [shippingAddress, setShippingAddress] = useState("");
   const [customerType, setCustomerType] = useState("");
@@ -44,6 +61,15 @@ export default function WholesaleOrderPage() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [createdRef, setCreatedRef] = useState("");
 
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedProductSearch(productSearch);
+      setProductPage(1);
+      setSelectedProductId("");
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [productSearch]);
+
   const wholesaleCustomers = useMemo(
     () => allCustomers.filter((c) => c.customerType === "Wholesale"),
     [allCustomers],
@@ -56,6 +82,35 @@ export default function WholesaleOrderPage() {
     })),
     [wholesaleCustomers],
   );
+
+  // Derive pre-selected customer details from the query parameter.
+  const preselectedCustomerObj = useMemo(() => {
+    if (!preselectedCustomer || allCustomers.length === 0) return null;
+    return wholesaleCustomers.find((c) => String(c.customerId) === String(preselectedCustomer)) || null;
+  }, [preselectedCustomer, wholesaleCustomers, allCustomers.length]);
+
+  // Display fields: use the pre-selected customer when available, otherwise the
+  // values set by the user via the Select onChange handler.
+  const displayCustomerName = preselectedCustomerObj
+    ? (preselectedCustomerObj.customerName || "")
+    : customerName;
+  const displayShippingAddress = preselectedCustomerObj
+    ? (preselectedCustomerObj.deliveryAddress || "")
+    : shippingAddress;
+  const displayCustomerType = preselectedCustomerObj
+    ? (preselectedCustomerObj.customerType || "")
+    : customerType;
+  const displayCustomerPhone = preselectedCustomerObj
+    ? (preselectedCustomerObj.phone || "")
+    : customerPhone;
+
+  // Fetch outstanding balance for the pre-selected customer.
+  useEffect(() => {
+    if (preselectedCustomerObj) {
+      fetchOutstanding(String(preselectedCustomerObj.customerId));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preselectedCustomerObj?.customerId]);
 
   const balancesCache = useRef({});
   async function fetchOutstanding(selectedCustomerId) {
@@ -83,6 +138,11 @@ export default function WholesaleOrderPage() {
   const grandTotal = useMemo(() => sumItemsTotal(lines), [lines]);
   const finalTotal = useMemo(() => grandTotal - discountAmount, [grandTotal, discountAmount]);
 
+  const stockShortages = useMemo(
+    () => lines.filter((line) => Number(line.quantity) > Number(line.available)),
+    [lines],
+  );
+
   const previousOutstanding = parseNumber(outstandingBalance) || 0;
   const amountDue = previousOutstanding + finalTotal;
   const paymentAtVoucher = recordingPayment ? (parseNumber(payment.amount) || 0) : 0;
@@ -93,11 +153,20 @@ export default function WholesaleOrderPage() {
     if (!product) return;
     const units = getSalesUnits(unitsByProduct[product.productId] || []);
     const unit = units[0];
-    const unitName = unit?.unitName || "";
-    const unitPrice = resolveUnitPrice(pricingByProduct[product.productId] || [], unit, "Wholesale", customerId);
+    const pricingRules = pricingByProduct[product.productId] || [];
     const availability = await fetchAvailability(product.productId);
-    const byUnit = aggregateAvailabilityByUnit(availability);
-    const available = byUnit[unitName]?.quantity ?? 0;
+    if (!availability) {
+      setError("Could not load stock availability for this product. Please try again.");
+      return;
+    }
+    const newLine = buildWholesaleLine({
+      product,
+      unit,
+      pricingRules,
+      availability,
+      customerId,
+      quantity,
+    });
     setLines((previous) => {
       const existing = previous.find((line) => line.productId === product.productId);
       if (existing) {
@@ -107,15 +176,7 @@ export default function WholesaleOrderPage() {
             : line,
         );
       }
-      return [...previous, {
-        productId: product.productId,
-        productUnitId: unit?.productUnitId || "",
-        productName: product.productName,
-        unitName,
-        unitPrice: parseNumber(unitPrice),
-        quantity,
-        available,
-      }];
+      return [...previous, newLine];
     });
     setSelectedProductId("");
     setQuantityInput(1);
@@ -153,7 +214,12 @@ export default function WholesaleOrderPage() {
       } : null,
     };
     try {
-      const created = await apiRequest("/sales", { method: "POST", body: JSON.stringify(payload) });
+      const created = await apiRequest("/sales", {
+        method: "POST",
+        headers: { "Idempotency-Key": checkoutIdempotencyKey(checkoutKeyRef, payload) },
+        body: JSON.stringify(payload),
+      });
+      clearCheckoutIdempotencyKey(checkoutKeyRef);
       setCreatedRef(formatSaleReference(created.saleId, created.saleType));
       setStep(STEPS.length - 1);
     } catch (requestError) {
@@ -193,13 +259,16 @@ export default function WholesaleOrderPage() {
         {step === 0 && (
           <div className="space-y-3">
              <Select
+               id="wholesale-customer"
                label="Customer"
                options={customerOptions}
                placeholder="Select a wholesale customer"
                value={customerId}
                onChange={(event) => {
                  const customer = wholesaleCustomers.find((c) => String(c.customerId) === event.target.value);
-                 setCustomerId(event.target.value);
+                 const nextCustomerId = event.target.value;
+                 setCustomerId(nextCustomerId);
+                 setLines((previous) => repriceWholesaleLines(previous, nextCustomerId));
                  setCustomerName(customer?.customerName || "");
                  setShippingAddress(customer?.deliveryAddress || "");
                  setCustomerType(customer?.customerType || "");
@@ -213,10 +282,24 @@ export default function WholesaleOrderPage() {
         )}
 
         {step === 1 && (
-          <div className="space-y-4">
-             {productOptions.length > 0 && (
+        <div className="space-y-4">
+             <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                 <Input
+                   id="wholesale-product-search"
+                   label="Search products"
+                   placeholder="Search product names"
+                   value={productSearch}
+                   onChange={(event) => { setProductSearch(event.target.value); setSelectedProductId(""); setProductPage(1); }}
+                   containerClassName="mb-0 sm:col-span-2"
+                 />
+                 <div className="sm:col-span-2 flex items-end text-sm text-slate-500">
+                   {productPagination ? `${productPagination.totalItems} matching products` : "Search the wholesale catalogue"}
+                 </div>
+             </div>
+             {productOptions.length > 0 ? (
                <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
                  <Select
+                   id="wholesale-product"
                    label="Product"
                    options={productOptions}
                    placeholder="Select product"
@@ -224,6 +307,7 @@ export default function WholesaleOrderPage() {
                    onChange={(event) => setSelectedProductId(event.target.value)}
                  />
                   <Input
+                    id="wholesale-quantity"
                     label="Quantity"
                     type="number"
                     min={1}
@@ -242,6 +326,23 @@ export default function WholesaleOrderPage() {
                    </Button>
                  </div>
                </div>
+             ) : (
+               <p className="rounded-lg bg-slate-50 p-4 text-sm text-slate-500">
+                 {products.length > 0
+                   ? "All products on this page have already been added."
+                   : debouncedProductSearch ? "No products match this search." : "No active products are available."}
+               </p>
+             )}
+             {productPagination && (
+               <Pagination
+                 currentPage={productPagination.currentPage}
+                 totalPages={productPagination.totalPages}
+                 totalItems={productPagination.totalItems}
+                 pageSize={productPagination.pageSize}
+                 pageSizeOptions={[10, 25, 50]}
+                 onPageChange={(page) => { setSelectedProductId(""); setProductPage(page); }}
+                 onPageSizeChange={(size) => { setSelectedProductId(""); setProductPageSize(size); setProductPage(1); }}
+               />
              )}
              {selectedProductId && (() => {
                const product = products.find((p) => String(p.productId) === String(selectedProductId));
@@ -314,10 +415,10 @@ export default function WholesaleOrderPage() {
           <div className="space-y-4">
             <div className="rounded-lg bg-slate-50 p-4">
               <p className="text-sm text-slate-600">Customer</p>
-              <p className="font-medium">{customerName || "—"}</p>
-              {customerPhone && <p className="text-sm text-slate-500">{customerPhone}</p>}
-              {shippingAddress && <p className="text-sm text-slate-500">{shippingAddress}</p>}
-              <p className="text-sm text-slate-500">Type: {customerType || "—"}</p>
+<p className="font-medium">{displayCustomerName || "—"}</p>
+               {displayCustomerPhone && <p className="text-sm text-slate-500">{displayCustomerPhone}</p>}
+               {displayShippingAddress && <p className="text-sm text-slate-500">{displayShippingAddress}</p>}
+               <p className="text-sm text-slate-500">Type: {displayCustomerType || "—"}</p>
               {outstandingBalance !== null && (
                 <p className="text-sm text-slate-500">
                   Previous Outstanding:{" "}
@@ -326,16 +427,28 @@ export default function WholesaleOrderPage() {
                   </span>
                 </p>
               )}
-            </div>
-            <table className="w-full text-sm text-left">
-              <thead className="bg-slate-50 text-slate-600">
-                <tr>
-                  <th className="px-3 py-2">Product</th>
-                  <th className="px-3 py-2 text-right">Unit Price</th>
-                  <th className="px-3 py-2 text-right">Qty</th>
-                  <th className="px-3 py-2 text-right">Total</th>
-                </tr>
-              </thead>
+             </div>
+             {stockShortages.length > 0 && (
+               <Alert type="warning" dismissible={false}>
+                 <div className="font-medium mb-1">Stock shortage detected</div>
+                 <ul className="list-disc list-inside text-sm">
+                   {stockShortages.map((line) => (
+                     <li key={line.productId}>
+                       {line.productName}: ordered {formatNumber(line.quantity)}, available {formatNumber(line.available)} — short by {formatNumber(line.quantity - line.available)}
+                     </li>
+                   ))}
+                 </ul>
+               </Alert>
+             )}
+             <table className="w-full text-sm text-left">
+               <thead className="bg-slate-50 text-slate-600">
+                 <tr>
+                   <th className="px-3 py-2">Product</th>
+                   <th className="px-3 py-2 text-right">Unit Price</th>
+                   <th className="px-3 py-2 text-right">Qty</th>
+                   <th className="px-3 py-2 text-right">Total</th>
+                 </tr>
+               </thead>
               <tbody className="divide-y divide-slate-200">
                 {lines.map((line) => (
                   <tr key={line.productId}>
@@ -477,16 +590,29 @@ export default function WholesaleOrderPage() {
           </div>
         )}
 
-        {step === 4 && (
-          <div className="space-y-4">
-            <div className="rounded-lg bg-slate-50 p-4">
-              <p className="text-sm text-slate-600">Customer</p>
-              <p className="font-medium">{customerName || "—"}</p>
-              <p className="text-sm text-slate-500">Type: {customerType || "—"}</p>
-              {customerPhone && <p className="text-sm text-slate-500">{customerPhone}</p>}
-              <p className="text-sm text-slate-500">Shipping: {shippingAddress || "—"}</p>
-            </div>
-            <div className="rounded-lg bg-slate-50 p-4">
+         {step === 4 && (
+           <div className="space-y-4">
+             <div className="rounded-lg bg-slate-50 p-4">
+               <p className="text-sm text-slate-600">Customer</p>
+<p className="font-medium">{displayCustomerName || "—"}</p>
+               <p className="text-sm text-slate-500">Type: {displayCustomerType || "—"}</p>
+               {displayCustomerPhone && <p className="text-sm text-slate-500">{displayCustomerPhone}</p>}
+               <p className="text-sm text-slate-500">Shipping: {displayShippingAddress || "—"}</p>
+             </div>
+             {stockShortages.length > 0 && (
+               <Alert type="error" dismissible={false} className="mt-4">
+                 <div className="font-medium mb-1">Stock shortage warning</div>
+                 <ul className="list-disc list-inside text-sm">
+                   {stockShortages.map((line) => (
+                     <li key={line.productId}>
+                       {line.productName}: ordered {formatNumber(line.quantity)}, available {formatNumber(line.available)} — short by {formatNumber(line.quantity - line.available)}
+                     </li>
+                   ))}
+                   </ul>
+                 <p className="mt-1 text-sm">The order can still be placed, but these items will be on backorder until stock arrives.</p>
+               </Alert>
+             )}
+             <div className="rounded-lg bg-slate-50 p-4">
               <p className="text-sm text-slate-600">Lines</p>
               <p className="font-medium">{lines.length} product(s)</p>
             </div>
@@ -563,7 +689,7 @@ export default function WholesaleOrderPage() {
         onClose={() => setConfirmOpen(false)}
         onConfirm={() => { setConfirmOpen(false); submit(); }}
         title="Place Wholesale Order"
-        message={`Create this wholesale order for ${customerName || "the selected customer"}?
+        message={`Create this wholesale order for ${displayCustomerName || "the selected customer"}?
 
 Voucher Total: ${formatCurrency(finalTotal)}
 Previous Outstanding: ${formatCurrency(previousOutstanding)}

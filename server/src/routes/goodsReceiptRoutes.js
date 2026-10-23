@@ -5,10 +5,10 @@ import {
   getGoodsReceipt,
   listGoodsReceipts,
 } from "../controllers/goodsReceiptController.js";
-import { authenticate } from "../middleware/authMiddleware.js";
+import { allowRoles, authenticate } from "../middleware/authMiddleware.js";
 
 const router = Router();
-router.use(authenticate);
+router.use(authenticate, allowRoles("Owner"));
 router.get("/", listGoodsReceipts);
 router.post("/", createGoodsReceipt);
 router.get("/:id", getGoodsReceipt);

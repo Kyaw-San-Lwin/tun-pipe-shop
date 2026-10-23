@@ -7,11 +7,11 @@ import {
   listForecastResults,
   runForecast,
 } from "../controllers/forecastController.js";
-import { authenticate } from "../middleware/authMiddleware.js";
+import { allowRoles, authenticate } from "../middleware/authMiddleware.js";
 
 const router = Router();
 
-router.use(authenticate);
+router.use(authenticate, allowRoles("Owner"));
 router.get("/products", listForecastProducts);
 router.get("/products/:productId", getProductSalesHistory);
 router.post("/run", runForecast);

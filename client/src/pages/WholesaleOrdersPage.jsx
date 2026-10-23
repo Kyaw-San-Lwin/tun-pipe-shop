@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiRequest } from "../api/client";
 import {
-  Button, Alert, LoadingState, EmptyState, Input, Select, StatusBadge, PageHeader,
+  Button, Alert, LoadingState, EmptyState, Input, Select, StatusBadge, PageHeader, Pagination,
 } from "../components";
-import { computePaymentStatusFromBalance, formatCurrency, formatDate, formatSaleReference, parseNumber } from "../utils/salesHelpers";
+import { computePaymentStatus, formatCurrency, formatDate, formatSaleReference } from "../utils/salesHelpers";
 
 const statusOptions = [
   { value: "Completed", label: "Completed" },
@@ -14,28 +14,27 @@ const statusOptions = [
 
 export default function WholesaleOrdersPage() {
   const [orders, setOrders] = useState([]);
-  const [outstandingByCustomer, setOutstandingByCustomer] = useState({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const [pagination, setPagination] = useState({ currentPage: 1, totalPages: 1, totalItems: 0, pageSize: 25 });
 
   async function load() {
     setLoading(true);
     setError("");
     const params = new URLSearchParams();
     params.set("saleType", "Wholesale");
+    params.set("page", String(page));
+    params.set("pageSize", String(pageSize));
     if (statusFilter) params.set("status", statusFilter);
     if (search) params.set("search", search);
     try {
-      const [salesData, balancesData] = await Promise.all([
-        apiRequest(`/sales?${params.toString()}`),
-        apiRequest("/reports/outstanding-balances"),
-      ]);
+      const salesData = await apiRequest(`/sales?${params.toString()}`);
       setOrders(salesData.sales || []);
-      const map = {};
-      (balancesData.customers || []).forEach((c) => { map[c.customerId] = parseNumber(c.outstandingBalance); });
-      setOutstandingByCustomer(map);
+      setPagination(salesData.pagination);
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -47,28 +46,16 @@ export default function WholesaleOrdersPage() {
     let active = true;
     const params = new URLSearchParams();
     params.set("saleType", "Wholesale");
+    params.set("page", String(page));
+    params.set("pageSize", String(pageSize));
     if (statusFilter) params.set("status", statusFilter);
     if (search) params.set("search", search);
     apiRequest(`/sales?${params.toString()}`)
-      .then((data) => { if (active) setOrders(data.sales || []); })
+      .then((data) => { if (active) { setOrders(data.sales || []); setPagination(data.pagination); } })
       .catch((requestError) => { if (active) setError(requestError.message); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [statusFilter, search]);
-
-  useEffect(() => {
-    let active = true;
-    apiRequest("/reports/outstanding-balances")
-      .then((data) => {
-        if (active) {
-          const map = {};
-          (data.customers || []).forEach((c) => { map[c.customerId] = parseNumber(c.outstandingBalance); });
-          setOutstandingByCustomer(map);
-        }
-      })
-      .catch(() => {});
-    return () => { active = false; };
-  }, []);
+  }, [statusFilter, search, page, pageSize]);
 
   const columns = useMemo(
     () => [
@@ -77,12 +64,16 @@ export default function WholesaleOrdersPage() {
       { key: "saleDate", header: "Date", render: (value) => formatDate(value) },
       { key: "totalAmount", header: "Total", render: (value) => formatCurrency(value) },
       {
+        key: "fulfilmentStatus",
+        header: "Fulfilment",
+        render: (value) => <StatusBadge status={value} type="fulfilment" />,
+      },
+      {
         key: "customerId",
         header: "Payment",
         render: (_value, row) => {
           if (!row.customerId) return <span className="text-slate-400">—</span>;
-          const balance = outstandingByCustomer[row.customerId];
-          const status = balance !== undefined ? computePaymentStatusFromBalance(balance) : "Outstanding";
+          const status = row.status === "Cancelled" ? "Cancelled" : computePaymentStatus(row.totalAmount, row.paymentApplied);
           return <StatusBadge status={status} type="payment" />;
         },
       },
@@ -97,7 +88,7 @@ export default function WholesaleOrdersPage() {
         ),
       },
     ],
-    [outstandingByCustomer],
+    [],
   );
 
   return (
@@ -119,13 +110,13 @@ export default function WholesaleOrdersPage() {
       <div className="mt-6 grid gap-3 rounded-xl bg-white p-4 shadow sm:grid-cols-3">
         <Input
           value={search}
-          onChange={(event) => setSearch(event.target.value)}
+          onChange={(event) => { setPage(1); setSearch(event.target.value); }}
           placeholder="Search customer"
           containerClassName="mb-0"
         />
         <Select
           value={statusFilter}
-          onChange={(event) => setStatusFilter(event.target.value)}
+          onChange={(event) => { setPage(1); setStatusFilter(event.target.value); }}
           options={statusOptions}
           placeholder="All statuses"
           containerClassName="mb-0"
@@ -161,6 +152,8 @@ export default function WholesaleOrdersPage() {
           </table>
         )}
       </div>
+
+      <Pagination currentPage={pagination.currentPage} totalPages={pagination.totalPages} totalItems={pagination.totalItems} pageSize={pagination.pageSize} onPageChange={setPage} onPageSizeChange={(size) => { setPageSize(size); setPage(1); }} className="mt-4 rounded-xl bg-white shadow" />
     </section>
   );
 }

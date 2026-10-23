@@ -141,10 +141,9 @@ export default function App() {
           <Route path="/sales-returns" element={<SalesReturnsPage />} />
           <Route path="/deliveries" element={<DeliveriesPage />} />
           <Route path="/material-issues" element={<MaterialIssuesPage />} />
-          <Route
-            path="/external-procurements"
-            element={<ExternalProcurementsPage />}
-          />
+          <Route element={<RequireOwner />}>
+            <Route path="/external-procurements" element={<ExternalProcurementsPage />} />
+          </Route>
           <Route element={<RequireOwner />}>
             <Route path="/users" element={<UsersPage />} />
           </Route>

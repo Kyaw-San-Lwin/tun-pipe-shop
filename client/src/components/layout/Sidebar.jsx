@@ -1,4 +1,6 @@
+import { useMemo } from "react";
 import { NavLink } from "react-router-dom";
+import { filterNavigationByRole } from "../../utils/navigationUtils";
 import {
   DashboardIcon,
   ProductsIcon,
@@ -74,29 +76,15 @@ const navigationGroups = [
   },
 ];
 
-const staffRestrictedPaths = new Set(["/users", "/forecasting", "/goods-receiving", "/external-procurements"]);
-
 export default function Sidebar({ user, collapsed = false, onNavigate, onLogout }) {
   const role = user?.role;
 
-  const visibleGroups = navigationGroups.filter((group) => {
-    if (group.items.length === 0) return false;
-    return group.items.some((item) => {
-      if (role !== "Owner" && staffRestrictedPaths.has(item.path)) return false;
-      return true;
-    });
-  }).map((group) => ({
-    ...group,
-    items: group.items.filter((item) => {
-      if (role !== "Owner" && staffRestrictedPaths.has(item.path)) return false;
-      return true;
-    }),
-  }));
+  const visibleGroups = useMemo(() => filterNavigationByRole(navigationGroups, role), [role]);
 
   return (
     <aside
       className={`
-        ${collapsed ? "w-16" : "w-64"}
+        ${collapsed ? "w-16" : "w-48"}
         flex flex-col bg-slate-900 text-white transition-all duration-300
       `}
     >

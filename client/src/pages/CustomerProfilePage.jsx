@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams, Link, useNavigate } from "react-router-dom";
 import { apiRequest } from "../api/client";
 import {
@@ -7,6 +7,7 @@ import {
 import {
   formatCurrency, formatDate, parseNumber,
 } from "../utils/salesHelpers";
+import { checkoutIdempotencyKey, clearCheckoutIdempotencyKey } from "../utils/idempotency";
 
 const TABS = [
   { key: "purchases", label: "Purchases" },
@@ -15,6 +16,7 @@ const TABS = [
 ];
 
 export default function CustomerProfilePage() {
+  const paymentKeyRef = useRef(null);
   const { id } = useParams();
   const navigate = useNavigate();
   const [activeTab, setActiveTab] = useState("purchases");
@@ -157,10 +159,14 @@ export default function CustomerProfilePage() {
         referenceNo: paymentReference.trim() || `Payment for ${customer?.customerName || "customer"}`,
         allocations,
       };
+      const paymentScope = `customer-payment-${id}`;
+      const idempotencyKey = checkoutIdempotencyKey(paymentKeyRef, payload, paymentScope);
       const data = await apiRequest(`/customers/${id}/payments`, {
         method: "POST",
+        headers: { "Idempotency-Key": idempotencyKey },
         body: JSON.stringify(payload),
       });
+      clearCheckoutIdempotencyKey(paymentKeyRef, paymentScope);
       const count = data.allocations?.length || 0;
       setMessage(`Payment of ${formatCurrency(amount)} recorded. Applied to ${count} voucher${count !== 1 ? "s" : ""}.`);
       setRecordOpen(false);
@@ -189,7 +195,7 @@ export default function CustomerProfilePage() {
         </div>
         <div className="flex gap-2">
           <Button variant="primary" size="sm" onClick={() => navigate(`/sales/wholesale/new?customer=${id}`)}>
-            New Wholesale Voucher
+            New Wholesale Order
           </Button>
           {customer?.customerType === "Wholesale" && (
             <Button variant="secondary" size="sm" onClick={openRecordPayment}>

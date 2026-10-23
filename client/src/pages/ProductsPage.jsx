@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiRequest } from "../api/client";
-import { Button, Modal, StatusBadge, Alert, LoadingState, EmptyState, ConfirmationDialog, Input, Select, PageHeader } from "../components";
+import { Button, Modal, StatusBadge, Alert, LoadingState, EmptyState, ConfirmationDialog, Input, Select, PageHeader, Pagination } from "../components";
 
 const emptyProduct = { productName: "", categoryId: "", description: "", status: "Active" };
 
@@ -65,6 +65,7 @@ export default function ProductsPage() {
   const [selectedProduct, setSelectedProduct] = useState(null);
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [loading, setLoading] = useState(true);
@@ -72,6 +73,9 @@ export default function ProductsPage() {
   const [message, setMessage] = useState("");
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmConfig, setConfirmConfig] = useState({ title: "", message: "", destructive: false, onConfirm: null });
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const [pagination, setPagination] = useState({ currentPage: 1, totalPages: 1, totalItems: 0, pageSize: 25 });
 
   async function loadProducts() {
     setLoading(true);
@@ -80,9 +84,12 @@ export default function ProductsPage() {
     if (search) params.set("search", search);
     if (categoryFilter) params.set("categoryId", categoryFilter);
     if (statusFilter) params.set("status", statusFilter);
+    params.set("page", String(page));
+    params.set("pageSize", String(pageSize));
     try {
       const data = await apiRequest(`/products?${params.toString()}`);
       setProducts(data.products);
+      setPagination(data.pagination || pagination);
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -98,20 +105,27 @@ export default function ProductsPage() {
     return () => { active = false; };
   }, []);
 
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search), 250);
+    return () => clearTimeout(timer);
+  }, [search]);
+
    useEffect(() => {
     let active = true;
     const params = new URLSearchParams();
-    if (search) params.set("search", search);
+    if (debouncedSearch) params.set("search", debouncedSearch);
     if (categoryFilter) params.set("categoryId", categoryFilter);
     if (statusFilter) params.set("status", statusFilter);
+    params.set("page", String(page));
+    params.set("pageSize", String(pageSize));
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setLoading(true);
     apiRequest(`/products?${params.toString()}`)
-      .then((data) => { if (active) setProducts(data.products); })
+      .then((data) => { if (active) { setProducts(data.products); setPagination(data.pagination); } })
       .catch((requestError) => { if (active) setError(requestError.message); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [search, categoryFilter, statusFilter]);
+  }, [debouncedSearch, categoryFilter, statusFilter, page, pageSize]);
 
   async function saveProduct(formData) {
     try {
@@ -174,20 +188,20 @@ export default function ProductsPage() {
       <div className="mt-6 grid gap-3 rounded-xl bg-white p-4 shadow md:grid-cols-3">
         <Input
           value={search}
-          onChange={(event) => setSearch(event.target.value)}
+          onChange={(event) => { setPage(1); setSearch(event.target.value); }}
           placeholder="Search product name"
           containerClassName="mb-0"
         />
         <Select
           value={categoryFilter}
-          onChange={(event) => setCategoryFilter(event.target.value)}
+          onChange={(event) => { setPage(1); setCategoryFilter(event.target.value); }}
           options={categories.map((category) => ({ value: category.categoryId, label: category.categoryName }))}
           placeholder="All categories"
           containerClassName="mb-0"
         />
         <Select
           value={statusFilter}
-          onChange={(event) => setStatusFilter(event.target.value)}
+          onChange={(event) => { setPage(1); setStatusFilter(event.target.value); }}
           options={[
             { value: "Active", label: "Active" },
             { value: "Inactive", label: "Inactive" },
@@ -222,6 +236,16 @@ export default function ProductsPage() {
           </table>
         )}
       </div>
+
+      <Pagination
+        currentPage={pagination.currentPage}
+        totalPages={pagination.totalPages}
+        totalItems={pagination.totalItems}
+        pageSize={pagination.pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={(size) => { setPageSize(size); setPage(1); }}
+        className="mt-4 rounded-xl bg-white shadow"
+      />
 
       {isFormOpen && (
         <ProductModal
