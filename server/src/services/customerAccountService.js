@@ -25,6 +25,7 @@ export async function getOutstandingBalance(customerId, connection) {
         SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS total
         FROM payment p
         WHERE p.status = 'Completed'
+          AND NOT EXISTS (SELECT 1 FROM material_issue_payment_allocation mipa WHERE mipa.paymentId = p.paymentId)
         GROUP BY p.customerId
       ) payments ON payments.customerId = c.customerId
      LEFT JOIN (
@@ -211,10 +212,12 @@ export async function getPaymentHistory(customerId, { limit = 25, offset = 0, st
   const [payments] = await pool.execute(
     `SELECT p.paymentId, p.paymentDate, p.amount, p.paymentMethod, p.referenceNo, p.status,
             u.username AS createdByName,
-            COUNT(pa.allocationId) AS voucherCount
+            COUNT(DISTINCT pa.allocationId) AS voucherCount,
+            COUNT(DISTINCT mipa.issueId) AS materialIssueCount
      FROM payment p
      LEFT JOIN user u ON u.userId = p.userId
      LEFT JOIN payment_allocation pa ON pa.paymentId = p.paymentId
+     LEFT JOIN material_issue_payment_allocation mipa ON mipa.paymentId = p.paymentId
      ${where}
      GROUP BY p.paymentId
      ORDER BY p.paymentDate DESC, p.paymentId DESC
@@ -225,7 +228,9 @@ export async function getPaymentHistory(customerId, { limit = 25, offset = 0, st
   const formatted = payments.map((p) => ({
     ...p,
     reference: `PAY-${p.paymentId}`,
-    appliedTo: p.voucherCount > 0 ? `Applied to ${p.voucherCount} voucher${p.voucherCount !== 1 ? "s" : ""}` : "Not allocated",
+    appliedTo: p.materialIssueCount > 0
+      ? `Applied to ${p.materialIssueCount} material issue${p.materialIssueCount !== 1 ? "s" : ""}`
+      : p.voucherCount > 0 ? `Applied to ${p.voucherCount} voucher${p.voucherCount !== 1 ? "s" : ""}` : "Not allocated",
   }));
 
   return {
@@ -324,7 +329,8 @@ export async function getAccountStatement(customerId, { limit = 50, offset = 0, 
     const [payments] = await pool.execute(
       `SELECT p.paymentId, p.paymentDate, p.amount, p.status, 'payment' AS eventType
        FROM payment p
-       WHERE ${paymentConditions.join(" AND ")}`,
+       WHERE ${paymentConditions.join(" AND ")}
+         AND NOT EXISTS (SELECT 1 FROM material_issue_payment_allocation mipa WHERE mipa.paymentId = p.paymentId)`,
       paymentValues,
     );
     events.push(...payments.map((p) => ({ ...p, reference: `PAY-${p.paymentId}` })));
@@ -468,7 +474,7 @@ export async function getAllOutstandingBalances({ search = "" } = {}) {
     values.push(`%${search.trim()}%`);
   }
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-  const [rows] = await pool.execute(
+  const queryBalances = (excludeMaterialIssuePayments) => pool.execute(
     `SELECT c.customerId, c.customerName, c.customerType,
              COALESCE(sales.totalSales, 0) AS totalSales,
              COALESCE(payments.totalPayments, 0) AS totalPayments,
@@ -484,6 +490,7 @@ export async function getAllOutstandingBalances({ search = "" } = {}) {
         SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS totalPayments
         FROM payment p
         WHERE p.status = 'Completed'
+          ${excludeMaterialIssuePayments ? "AND NOT EXISTS (SELECT 1 FROM material_issue_payment_allocation mipa WHERE mipa.paymentId = p.paymentId)" : ""}
         GROUP BY p.customerId
       ) payments ON payments.customerId = c.customerId
       LEFT JOIN (
@@ -497,6 +504,18 @@ export async function getAllOutstandingBalances({ search = "" } = {}) {
       ORDER BY outstandingBalance DESC, c.customerName`,
     values,
   );
+
+  let rows;
+  try {
+    [rows] = await queryBalances(true);
+  } catch (error) {
+    // Older installed schemas may not yet have the issue-payment allocation table.
+    // Without that table, payment rows cannot be allocated to material issues.
+    if (error.code !== "ER_NO_SUCH_TABLE" || !String(error.message).includes("material_issue_payment_allocation")) {
+      throw error;
+    }
+    [rows] = await queryBalances(false);
+  }
   return rows.map((r) => ({
     ...r,
     totalSales: Number(r.totalSales),

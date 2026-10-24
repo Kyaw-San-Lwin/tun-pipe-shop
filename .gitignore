@@ -4,6 +4,11 @@
 !client/.env.example
 !server/.env.example
 node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+forecasting/.python-runtime/
+forecasting/.uv-cache/
 dist/
 coverage/
 *.log

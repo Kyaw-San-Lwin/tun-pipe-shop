@@ -19,6 +19,7 @@ const pageTitles = {
   "/forecasting": { title: "Forecasting", description: "Compare sales forecasting models" },
   "/reports": { title: "Reports", description: "Generate reports from sales, inventory and operational records" },
   "/users": { title: "Users", description: "Manage user accounts" },
+  "/profile": { title: "My Profile", description: "Update your sign-in details" },
 };
 
 function getPageTitle(pathname) {

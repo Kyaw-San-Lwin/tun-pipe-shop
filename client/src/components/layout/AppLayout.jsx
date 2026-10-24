@@ -7,19 +7,13 @@ export default function AppLayout({ user, onLogout }) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   useEffect(() => {
-    const handleResize = () => {
-      if (window.innerWidth < 1024) {
-        setSidebarCollapsed(true);
-      }
-    };
+    const handleResize = () => setSidebarCollapsed(window.innerWidth < 1024);
     handleResize();
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
   }, []);
 
-  const handleNavigate = () => {
-    setSidebarCollapsed(false);
-  };
+  const handleNavigate = () => setSidebarCollapsed(window.innerWidth < 1024);
 
   return (
     <div className="flex min-h-screen bg-slate-50">
@@ -30,7 +24,7 @@ export default function AppLayout({ user, onLogout }) {
         onLogout={onLogout}
       />
 
-      <div className="flex-1 overflow-x-hidden">
+      <div className="min-w-0 flex-1 overflow-x-hidden">
         <Header
           user={user}
           sidebarCollapsed={sidebarCollapsed}
@@ -39,7 +33,7 @@ export default function AppLayout({ user, onLogout }) {
           pageDescription={null}
         />
 
-        <main className="p-6">
+        <main className="min-w-0 p-4 sm:p-6">
           <Outlet />
         </main>
       </div>

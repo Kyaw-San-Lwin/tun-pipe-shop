@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button, Input, Modal, Select } from "../../components";
+import { Alert, Button, Input, Modal, Select } from "../../components";
 
 export default function StockTransferModal({ open, onClose, onSave, warehouses = [], product = null }) {
   const [fromWarehouseId, setFromWarehouseId] = useState("");
@@ -60,6 +60,7 @@ export default function StockTransferModal({ open, onClose, onSave, warehouses =
     <Modal
       isOpen={open}
       onClose={onClose}
+      closeDisabled={submitting}
       title={`Transfer stock${product ? `: ${product.productName}` : ""}`}
       size="md"
     >
@@ -92,7 +93,6 @@ export default function StockTransferModal({ open, onClose, onSave, warehouses =
           onChange={(e) => setQuantity(e.target.value)}
           min={1}
           step={1}
-          error={error}
           required
         />
         <Input
@@ -102,7 +102,7 @@ export default function StockTransferModal({ open, onClose, onSave, warehouses =
           placeholder="Reason or note for this transfer"
           maxLength={255}
         />
-        {error && <p className="text-sm text-red-600">{error}</p>}
+        {error && <Alert type="error">{error}</Alert>}
         <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
           <Button variant="secondary" size="sm" onClick={() => { resetFields(); onClose(); }} disabled={submitting}>
             Cancel

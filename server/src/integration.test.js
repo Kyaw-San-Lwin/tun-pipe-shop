@@ -35,7 +35,10 @@ async function canConnect() {
       port: Number(process.env.DB_PORT || 3306),
       user: process.env.DB_USER || "root",
       password: process.env.DB_PASSWORD || "",
+      database: TEST_DB_NAME,
     });
+    const [[identity]] = await conn.query("SELECT DATABASE() AS selectedDatabase");
+    if (identity.selectedDatabase !== TEST_DB_NAME) throw new Error("Connected to an unexpected database.");
     await conn.end();
     return true;
   } catch {
@@ -65,18 +68,24 @@ async function seed(pool) {
 }
 
 async function clearData(pool) {
+  const [[identity]] = await pool.query("SELECT DATABASE() AS selectedDatabase");
+  if (identity.selectedDatabase !== TEST_DB_NAME) throw new Error("Refusing test cleanup outside tun_pipe_shop_test.");
   await pool.query("SET FOREIGN_KEY_CHECKS = 0");
   try {
     const truncateStatements = `
     TRUNCATE TABLE checkout_idempotency;
     TRUNCATE TABLE payment_idempotency;
     TRUNCATE TABLE sales_return_idempotency;
+    TRUNCATE TABLE material_issue_payment_allocation;
+    TRUNCATE TABLE material_issue_transaction;
     TRUNCATE TABLE payment_allocation;
     TRUNCATE TABLE material_issue_item;
     TRUNCATE TABLE material_issue;
     TRUNCATE TABLE receipt_allocation;
     TRUNCATE TABLE goods_receipt;
     TRUNCATE TABLE external_procurement;
+    TRUNCATE TABLE delivery_idempotency;
+    TRUNCATE TABLE delivery_item;
     TRUNCATE TABLE delivery;
     TRUNCATE TABLE sales_return_item;
     TRUNCATE TABLE sales_return;

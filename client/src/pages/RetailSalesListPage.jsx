@@ -145,7 +145,7 @@ export default function RetailSalesListPage() {
           placeholder="All statuses"
           containerClassName="mb-0"
         />
-        <Button variant="secondary" size="sm" onClick={load} className="h-fit self-end">Refresh</Button>
+        <Button variant="secondary" size="sm" onClick={load} className="h-11 self-end">Refresh</Button>
       </div>
 
       <div className="mt-6 overflow-x-auto rounded-xl bg-white shadow">

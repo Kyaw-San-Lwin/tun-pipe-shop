@@ -2,6 +2,17 @@ import pool from "../config/db.js";
 
 const validProcurementTypes = ["Customer Order", "Stock Replenishment"];
 const validStatuses = ["Requested", "Approved", "Rejected", "Fulfilled", "Cancelled"];
+const statusTransitions = {
+  Requested: ["Approved", "Rejected", "Cancelled"],
+  Approved: ["Fulfilled", "Cancelled"],
+  Rejected: [],
+  Fulfilled: [],
+  Cancelled: [],
+};
+
+export function procurementStatusTransitions(status) {
+  return statusTransitions[status] || [];
+}
 
 function positiveId(value) {
   return Number.isInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
@@ -74,6 +85,44 @@ export async function getExternalProcurement(req, res, next) {
     return res.json({ procurement: procurements[0] });
   } catch (error) {
     return next(error);
+  }
+}
+
+export async function updateExternalProcurementStatus(req, res, next) {
+  const { status } = req.body || {};
+  if (!validStatuses.includes(status)) {
+    return res.status(400).json({ message: "Choose a valid external procurement status." });
+  }
+
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[procurement]] = await connection.execute(
+      "SELECT procurementId, status FROM external_procurement WHERE procurementId = ? FOR UPDATE",
+      [req.params.id],
+    );
+    if (!procurement) {
+      await connection.rollback();
+      return res.status(404).json({ message: "External procurement not found." });
+    }
+    const allowedStatuses = procurementStatusTransitions(procurement.status);
+    if (!allowedStatuses.includes(status)) {
+      await connection.rollback();
+      return res.status(409).json({
+        message: `Cannot change procurement status from ${procurement.status} to ${status}.`,
+      });
+    }
+    await connection.execute(
+      "UPDATE external_procurement SET status = ? WHERE procurementId = ?",
+      [status, procurement.procurementId],
+    );
+    await connection.commit();
+    return res.json({ procurementId: Number(procurement.procurementId), status });
+  } catch (error) {
+    await connection.rollback();
+    return next(error);
+  } finally {
+    connection.release();
   }
 }
 

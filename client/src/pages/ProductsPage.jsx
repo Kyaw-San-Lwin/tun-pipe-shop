@@ -2,31 +2,35 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiRequest } from "../api/client";
 import { Button, Modal, StatusBadge, Alert, LoadingState, EmptyState, ConfirmationDialog, Input, Select, PageHeader, Pagination } from "../components";
+import useAsyncSubmit from "../hooks/useAsyncSubmit";
 
 const emptyProduct = { productName: "", categoryId: "", description: "", status: "Active" };
 
 function ProductModal({ product, categories, onClose, onSave }) {
   const [formData, setFormData] = useState(product ? { ...product, categoryId: String(product.categoryId) } : emptyProduct);
+  const { pending, error, run } = useAsyncSubmit();
 
   function submit(event) {
     event.preventDefault();
-    onSave({ ...formData, categoryId: Number(formData.categoryId) });
+    run(() => onSave({ ...formData, categoryId: Number(formData.categoryId) }));
   }
 
   return (
     <Modal
       isOpen={true}
       onClose={onClose}
+      closeDisabled={pending}
       title={product ? "Edit Product" : "Add Product"}
       size="lg"
       actions={
         <>
-          <Button variant="secondary" size="sm" onClick={onClose}>Cancel</Button>
-          <Button type="submit" variant="primary" size="sm" form="product-form">Save</Button>
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={pending}>Cancel</Button>
+          <Button type="submit" variant="primary" size="sm" form="product-form" loading={pending}>{pending ? "Saving..." : "Save"}</Button>
         </>
       }
     >
       <form id="product-form" onSubmit={submit} className="space-y-4">
+        {error && <Alert type="error">{error}</Alert>}
         <Input
           label="Product name"
           value={formData.productName}
@@ -128,15 +132,11 @@ export default function ProductsPage() {
   }, [debouncedSearch, categoryFilter, statusFilter, page, pageSize]);
 
   async function saveProduct(formData) {
-    try {
-      await apiRequest(selectedProduct ? `/products/${selectedProduct.productId}` : "/products", { method: selectedProduct ? "PUT" : "POST", body: JSON.stringify(formData) });
-      setMessage(`Product ${selectedProduct ? "updated" : "created"} successfully.`);
-      setIsFormOpen(false);
-      setSelectedProduct(null);
-      await loadProducts();
-    } catch (requestError) {
-      setError(requestError.message);
-    }
+    await apiRequest(selectedProduct ? `/products/${selectedProduct.productId}` : "/products", { method: selectedProduct ? "PUT" : "POST", body: JSON.stringify(formData) });
+    setMessage(`Product ${selectedProduct ? "updated" : "created"} successfully.`);
+    setIsFormOpen(false);
+    setSelectedProduct(null);
+    await loadProducts();
   }
 
   async function toggleStatus(product) {
@@ -227,8 +227,10 @@ export default function ProductsPage() {
                   <td className="px-6 py-4">{product.description || "—"}</td>
                   <td className="px-6 py-4"><StatusBadge status={product.status} /></td>
                    <td className="px-6 py-4">
-                     <Button variant="ghost" size="sm" className="mr-2" onClick={() => { setSelectedProduct(product); setIsFormOpen(true); }}>Edit</Button>
-                     <Button variant="destructive" size="sm" onClick={() => toggleStatus(product)}>{product.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                     <div className="flex flex-wrap items-center gap-2">
+                       <Button variant="outline" size="sm" onClick={() => { setSelectedProduct(product); setIsFormOpen(true); }}>Edit</Button>
+                       <Button variant="destructive" size="sm" onClick={() => toggleStatus(product)}>{product.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                     </div>
                    </td>
                 </tr>
               ))}

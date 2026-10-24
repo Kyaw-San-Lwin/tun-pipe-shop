@@ -1,5 +1,5 @@
 import pool from "../config/db.js";
-import { addStock } from "../services/stockService.js";
+import { addStock, resolveInventoryQuantity } from "../services/stockService.js";
 import { hashLogicalRequest, isValidIdempotencyKey } from "../utils/idempotency.js";
 
 const validStatuses = ["Received", "Allocated", "Cancelled"];
@@ -89,13 +89,58 @@ export async function getGoodsReceipt(req, res, next) {
 }
 
 export async function createGoodsReceipt(req, res, next) {
+  const idempotencyKey = req.get("Idempotency-Key");
+  if (!isValidIdempotencyKey(idempotencyKey)) {
+    return res.status(400).json({ message: "A valid Idempotency-Key header is required." });
+  }
   const connection = await pool.getConnection();
   try {
     const data = req.body;
     const message = validateGoodsReceipt(data);
     if (message) return res.status(400).json({ message });
 
+    const normalizedRequest = {
+      supplierId: Number(data.supplierId),
+      productId: Number(data.productId),
+      quantity: Number(data.quantity),
+      productUnitId: Number(data.productUnitId),
+      purchaseWeight: data.purchaseWeight == null || data.purchaseWeight === "" ? null : Number(data.purchaseWeight),
+      unitCost: Number(data.unitCost),
+      receivedDate: data.receivedDate || null,
+      status: data.status || "Received",
+      notes: data.notes?.trim() || null,
+    };
+    const requestHash = hashLogicalRequest(normalizedRequest);
+
     await connection.beginTransaction();
+
+    try {
+      await connection.execute(
+        `INSERT INTO goods_receipt_idempotency (userId, idempotencyKey, requestHash)
+         VALUES (?, ?, ?)`,
+        [req.user.userId, idempotencyKey, requestHash],
+      );
+    } catch (error) {
+      if (error.code !== "ER_DUP_ENTRY") throw error;
+      await connection.rollback();
+      const [[previous]] = await connection.execute(
+        `SELECT requestHash, responseStatus, responseBody
+           FROM goods_receipt_idempotency WHERE userId = ? AND idempotencyKey = ?`,
+        [req.user.userId, idempotencyKey],
+      );
+      if (!previous) throw error;
+      if (previous.requestHash !== requestHash) {
+        return res.status(409).json({ message: "This Idempotency-Key was already used with a different goods receipt request." });
+      }
+      if (!previous.responseStatus || !previous.responseBody) {
+        return res.status(503).json({ message: "The original goods receipt result is not available yet. Retry with the same Idempotency-Key." });
+      }
+      const responseBody = typeof previous.responseBody === "string"
+        ? JSON.parse(previous.responseBody)
+        : previous.responseBody;
+      res.set("Idempotency-Replayed", "true");
+      return res.status(Number(previous.responseStatus)).json(responseBody);
+    }
 
     const [supplierCheck] = await connection.execute(
       "SELECT supplierId FROM supplier WHERE supplierId = ? AND status = 'Active'",
@@ -121,21 +166,28 @@ export async function createGoodsReceipt(req, res, next) {
       return res.status(400).json({ message: "The selected unit is not configured as a purchase unit for this product." });
     }
 
+    const stockSnapshot = await resolveInventoryQuantity(connection, {
+      productId: Number(data.productId),
+      productUnitId: Number(data.productUnitId),
+      quantity: Number(data.quantity),
+    });
+
     const receivedDate = data.receivedDate || new Date().toISOString().slice(0, 19).replace('T', ' ');
 
     const [result] = await connection.execute(
-      `INSERT INTO goods_receipt (supplierId, productId, productUnitId, quantity, purchaseWeight, unitCost, receivedDate, status, receivedBy, updatedBy)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO goods_receipt
+        (supplierId, productId, productUnitId, inventoryUnitId, inventoryUnitsPerUnit, inventoryTrackingStatus,
+         quantity, purchaseWeight, unitCost, receivedDate, status, receivedBy, updatedBy)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        data.supplierId, data.productId, Number(data.productUnitId), Number(data.quantity),
+        data.supplierId, data.productId, Number(data.productUnitId),
+        stockSnapshot.inventoryUnitId, stockSnapshot.inventoryUnitsPerUnit, stockSnapshot.trackingStatus, Number(data.quantity),
         data.purchaseWeight ? Number(data.purchaseWeight) : null,
         Number(data.unitCost), receivedDate, data.status || "Received", req.user.userId, req.user.userId,
       ],
     );
 
-    await connection.commit();
-
-    const [receipt] = await pool.execute(
+    const [receipt] = await connection.execute(
       `SELECT gr.receiptId, gr.supplierId, s.supplierName, gr.productId, p.productName,
               gr.quantity, pu.unitName AS purchaseUnit, gr.purchaseWeight, gr.unitCost, gr.receivedDate, gr.status
        FROM goods_receipt gr
@@ -145,7 +197,15 @@ export async function createGoodsReceipt(req, res, next) {
        WHERE gr.receiptId = ?`,
       [result.insertId],
     );
-    return res.status(201).json({ receipt: receipt[0] });
+    const responseBody = { receipt: receipt[0] };
+    await connection.execute(
+      `UPDATE goods_receipt_idempotency
+          SET receiptId = ?, responseStatus = 201, responseBody = ?
+        WHERE userId = ? AND idempotencyKey = ? AND requestHash = ?`,
+      [result.insertId, JSON.stringify(responseBody), req.user.userId, idempotencyKey, requestHash],
+    );
+    await connection.commit();
+    return res.status(201).json(responseBody);
   } catch (error) {
     await connection.rollback();
     return next(error);
@@ -168,7 +228,7 @@ export async function createReceiptAllocation(req, res, next) {
 
     await connection.beginTransaction();
     const [receivers] = await connection.execute(
-      "SELECT receiptId, productId, productUnitId, quantity, status FROM goods_receipt WHERE receiptId = ? FOR UPDATE",
+      "SELECT receiptId, productId, productUnitId, inventoryUnitId, inventoryUnitsPerUnit, inventoryTrackingStatus, quantity, status FROM goods_receipt WHERE receiptId = ? FOR UPDATE",
       [receiptId],
     );
     if (!receivers[0]) {
@@ -214,6 +274,10 @@ export async function createReceiptAllocation(req, res, next) {
     }
 
     if (data.destinationType === "Warehouse" || data.destinationType === "WAREHOUSE") {
+      if (receipt.inventoryTrackingStatus === "Untracked") {
+        await connection.rollback();
+        return res.status(409).json({ message: "This receipt belongs to an untracked product and cannot be added to warehouse inventory." });
+      }
       if (!positiveId(data.warehouseId)) return res.status(400).json({ message: "A valid warehouse is required." });
       const [whCheck] = await connection.execute(
         "SELECT warehouseId FROM warehouse WHERE warehouseId = ? AND status = 'Active'",
@@ -236,6 +300,10 @@ export async function createReceiptAllocation(req, res, next) {
         productUnitId: receipt.productUnitId,
         warehouseId: data.warehouseId,
         quantity,
+        inventoryUnitId: receipt.inventoryUnitId,
+        inventoryUnitsPerUnit: receipt.inventoryUnitsPerUnit,
+        inventoryTrackingStatus: receipt.inventoryTrackingStatus,
+        inventoryQuantity: Number(quantity) * Number(receipt.inventoryUnitsPerUnit || 1),
         movementType,
         reason: `Allocated from receipt #${receiptId}`,
         createdBy: req.user.userId,

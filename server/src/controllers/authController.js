@@ -13,6 +13,13 @@ export function validateRegistration(data) {
   return null;
 }
 
+export function validateProfileUpdate(data) {
+  if (typeof data.username !== "string" || !data.username.trim()) return "Username is required.";
+  if (data.username.trim().length > 100) return "Username must be 100 characters or fewer.";
+  if (typeof data.currentPassword !== "string" || !data.currentPassword) return "Enter your current password to update your profile.";
+  return null;
+}
+
 export async function login(req, res, next) {
   try {
     const username = req.body.username?.trim();
@@ -119,4 +126,49 @@ export async function logout(_req, res) {
 
 export async function profile(req, res) {
   return res.json({ user: publicUser(req.user) });
+}
+
+export async function updateProfile(req, res, next) {
+  const data = req.body || {};
+  const validationError = validateProfileUpdate(data);
+  if (validationError) return res.status(400).json({ message: validationError });
+
+  const username = data.username.trim();
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[user]] = await connection.execute(
+      "SELECT userId, passwordHash FROM `user` WHERE userId = ? AND status = 'Active' FOR UPDATE",
+      [req.user.userId],
+    );
+    if (!user || !(await bcrypt.compare(data.currentPassword, user.passwordHash))) {
+      await connection.rollback();
+      return res.status(401).json({ message: "Current password is incorrect." });
+    }
+
+    const [conflicts] = await connection.execute(
+      "SELECT userId FROM `user` WHERE username = ? AND userId <> ? LIMIT 1",
+      [username, req.user.userId],
+    );
+    if (conflicts.length) {
+      await connection.rollback();
+      return res.status(409).json({ message: "That username is already in use." });
+    }
+
+    await connection.execute("UPDATE `user` SET username = ? WHERE userId = ?", [username, req.user.userId]);
+    const [[updatedUser]] = await connection.execute(
+      "SELECT userId, username, role, status FROM `user` WHERE userId = ?",
+      [req.user.userId],
+    );
+    await connection.commit();
+    return res.json({ user: publicUser(updatedUser) });
+  } catch (error) {
+    await connection.rollback();
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({ message: "That username is already in use." });
+    }
+    return next(error);
+  } finally {
+    connection.release();
+  }
 }

@@ -4,6 +4,13 @@ import { Button, Modal, StatusBadge, Alert, LoadingState, EmptyState, Input, Sel
 
 const validProcurementTypes = ["Customer Order", "Stock Replenishment"];
 const validStatuses = ["Requested", "Approved", "Rejected", "Fulfilled", "Cancelled"];
+const procurementStatusTransitions = {
+  Requested: ["Approved", "Rejected", "Cancelled"],
+  Approved: ["Fulfilled", "Cancelled"],
+  Rejected: [],
+  Fulfilled: [],
+  Cancelled: [],
+};
 
 function ProcurementModal({ onClose, onSave, customers, products }) {
   const [formData, setFormData] = useState({
@@ -139,6 +146,8 @@ export default function ExternalProcurementsPage() {
   const [statusFilter, setStatusFilter] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
+  const [statusDrafts, setStatusDrafts] = useState({});
+  const [updatingStatusId, setUpdatingStatusId] = useState(null);
 
   useEffect(() => {
     let active = true;
@@ -196,6 +205,30 @@ export default function ExternalProcurementsPage() {
     }
   }
 
+  async function updateStatus(procurement, status) {
+    setUpdatingStatusId(procurement.procurementId);
+    setError("");
+    try {
+      await apiRequest(`/external-procurements/${procurement.procurementId}/status`, {
+        method: "PATCH",
+        body: JSON.stringify({ status }),
+      });
+      setProcurements((current) => current.map((item) => (
+        item.procurementId === procurement.procurementId ? { ...item, status } : item
+      )));
+      setStatusDrafts((current) => {
+        const next = { ...current };
+        delete next[procurement.procurementId];
+        return next;
+      });
+      setMessage(`Procurement #${procurement.procurementId} status updated to ${status}.`);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setUpdatingStatusId(null);
+    }
+  }
+
   return (
     <section>
       <PageHeader
@@ -231,7 +264,7 @@ export default function ExternalProcurementsPage() {
           placeholder="All statuses"
           containerClassName="mb-0"
         />
-        <Button variant="secondary" size="sm" onClick={load} className="h-fit self-end">Refresh</Button>
+        <Button variant="secondary" size="sm" onClick={load} className="h-11 self-end">Refresh</Button>
         <div className="text-sm text-slate-500 self-center">
           {procurements.filter((p) => p.status === "Requested" || p.status === "Approved").length} pending/approved
         </div>
@@ -253,6 +286,7 @@ export default function ExternalProcurementsPage() {
                 <th className="px-6 py-4">Price</th>
                 <th className="px-6 py-4">Date</th>
                 <th className="px-6 py-4">Status</th>
+                <th className="px-6 py-4">Update status</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 text-slate-700">
@@ -267,6 +301,30 @@ export default function ExternalProcurementsPage() {
                   <td className="px-6 py-4">{procurement.sellingPrice ? `${Number(procurement.sellingPrice).toLocaleString("en-MM")} MMK` : "-"}</td>
                   <td className="px-6 py-4">{new Date(procurement.requestDate).toLocaleDateString()}</td>
                   <td className="px-6 py-4"><StatusBadge status={procurement.status} /></td>
+                  <td className="px-6 py-4">
+                    {procurementStatusTransitions[procurement.status]?.length ? (
+                      <div className="flex min-w-64 items-end gap-2">
+                        <Select
+                          aria-label={`New status for procurement ${procurement.procurementId}`}
+                          value={statusDrafts[procurement.procurementId] || ""}
+                          onChange={(event) => setStatusDrafts((current) => ({ ...current, [procurement.procurementId]: event.target.value }))}
+                          options={procurementStatusTransitions[procurement.status].map((status) => ({ value: status, label: status }))}
+                          placeholder="Choose status"
+                          containerClassName="mb-0 min-w-40 flex-1"
+                          disabled={updatingStatusId === procurement.procurementId}
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={!statusDrafts[procurement.procurementId] || updatingStatusId === procurement.procurementId}
+                          loading={updatingStatusId === procurement.procurementId}
+                          onClick={() => updateStatus(procurement, statusDrafts[procurement.procurementId])}
+                        >
+                          Update
+                        </Button>
+                      </div>
+                    ) : <span className="text-sm text-slate-500">Final status</span>}
+                  </td>
                 </tr>
               ))}
             </tbody>

@@ -71,7 +71,12 @@ export async function getPayment(req, res, next) {
        WHERE pa.paymentId = ?`,
       [req.params.id],
     );
-    return res.json({ payment: payments[0], allocations });
+    const [materialIssueAllocations] = await pool.execute(
+      `SELECT mipa.allocationId, mipa.paymentId, mipa.issueId, mipa.amount, mipa.allocatedAt
+         FROM material_issue_payment_allocation mipa WHERE mipa.paymentId = ?`,
+      [req.params.id],
+    );
+    return res.json({ payment: payments[0], allocations, materialIssueAllocations });
   } catch (error) {
     return next(error);
   }

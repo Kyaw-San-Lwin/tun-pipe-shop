@@ -1,31 +1,35 @@
 import { useEffect, useState } from "react";
 import { apiRequest } from "../api/client";
 import { Button, Modal, StatusBadge, Alert, LoadingState, EmptyState, ConfirmationDialog, Input, Select, PageHeader } from "../components";
+import useAsyncSubmit from "../hooks/useAsyncSubmit";
 
 const blankUser = { username: "", password: "", role: "Staff", status: "Active" };
 
 function UserModal({ user, onClose, onSave }) {
   const [form, setForm] = useState(user ? { ...user, password: "" } : blankUser);
+  const { pending, error, run } = useAsyncSubmit();
 
   function submit(event) {
     event.preventDefault();
-    onSave(form);
+    run(() => onSave(form));
   }
 
   return (
     <Modal
       isOpen={true}
       onClose={onClose}
+      closeDisabled={pending}
       title={user ? "Edit User" : "Create User"}
       size="md"
       actions={
         <>
-          <Button variant="secondary" size="sm" onClick={onClose}>Cancel</Button>
-          <Button type="submit" variant="primary" size="sm" form="user-form">Save</Button>
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={pending}>Cancel</Button>
+          <Button type="submit" variant="primary" size="sm" form="user-form" loading={pending}>{pending ? "Saving..." : "Save"}</Button>
         </>
       }
     >
       <form id="user-form" onSubmit={submit} className="space-y-4">
+        {error && <Alert type="error">{error}</Alert>}
         <Input
           label="Username"
           value={form.username}
@@ -96,16 +100,12 @@ export default function UsersPage() {
   }, []);
 
   async function save(form) {
-    try {
-      const body = selected ? { username: form.username, role: form.role, status: form.status } : form;
-      await apiRequest(selected ? `/users/${selected.userId}` : "/users", { method: selected ? "PUT" : "POST", body: JSON.stringify(body) });
-      setMessage(`User ${selected ? "updated" : "created"}.`);
-      setOpen(false);
-      setSelected(null);
-      await load();
-    } catch (requestError) {
-      setError(requestError.message);
-    }
+    const body = selected ? { username: form.username, role: form.role, status: form.status } : form;
+    await apiRequest(selected ? `/users/${selected.userId}` : "/users", { method: selected ? "PUT" : "POST", body: JSON.stringify(body) });
+    setMessage(`User ${selected ? "updated" : "created"}.`);
+    setOpen(false);
+    setSelected(null);
+    await load();
   }
 
   async function toggle(user) {
@@ -164,8 +164,10 @@ export default function UsersPage() {
                   <td className="px-6 py-4">{user.role}</td>
                   <td className="px-6 py-4"><StatusBadge status={user.status} /></td>
                   <td className="px-6 py-4">
-                    <Button variant="ghost" size="sm" className="mr-2" onClick={() => { setSelected(user); setOpen(true); }}>Edit</Button>
-                    <Button variant="destructive" size="sm" onClick={() => toggle(user)}>{user.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button variant="outline" size="sm" onClick={() => { setSelected(user); setOpen(true); }}>Edit</Button>
+                      <Button variant="destructive" size="sm" onClick={() => toggle(user)}>{user.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                    </div>
                   </td>
                 </tr>
               ))}

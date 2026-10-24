@@ -10,10 +10,7 @@ Evaluation: MAE, RMSE using chronological hold-out validation
 """
 
 import os
-import json
-import sys
 from datetime import datetime
-from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -38,7 +35,7 @@ def get_db_config():
     }
 
 
-def load_sales_data(product_id, conn=None):
+def load_sales_data(product_id, product_unit_id, conn=None):
     own_conn = conn is None
     if own_conn:
         conn = pymysql.connect(**get_db_config())
@@ -49,15 +46,16 @@ def load_sales_data(product_id, conn=None):
                 SELECT
                     s.saleDate,
                     si.quantity,
-                    si.unit,
+                    pu.unitName AS unit,
                     si.unitPrice
                 FROM sale_item si
                 JOIN sale s ON s.saleId = si.saleId
-                WHERE si.productId = %s
+                JOIN product_unit pu ON pu.productUnitId = si.productUnitId
+                WHERE si.productId = %s AND si.productUnitId = %s
                   AND s.status = 'Completed'
                 ORDER BY s.saleDate ASC
                 """,
-                (product_id,),
+                (product_id, product_unit_id),
             )
             rows = cursor.fetchall()
         return rows
@@ -71,18 +69,26 @@ def prepare_sales_data(raw_rows):
         return pd.DataFrame(columns=["period", "quantity", "unit"])
 
     df = pd.DataFrame(raw_rows)
-    df["saleDate"] = pd.to_datetime(df["saleDate"])
-    df["quantity"] = pd.to_numeric(df["quantity"], errors="coerce").fillna(0)
+    df["saleDate"] = pd.to_datetime(df["saleDate"], errors="coerce")
+    df["quantity"] = pd.to_numeric(df["quantity"], errors="coerce")
+    if df["saleDate"].isna().any() or df["quantity"].isna().any():
+        raise ValueError("Historical sales contain invalid dates or nonnumeric quantities.")
+    if (df["quantity"] < 0).any():
+        raise ValueError("Historical sales contain negative quantities.")
+    units = df["unit"].dropna().unique()
+    if len(units) > 1:
+        raise ValueError("Sales history contains multiple units; forecast each product unit separately.")
+    if len(units) == 0:
+        raise ValueError("Historical sales do not identify a product unit.")
     df["month"] = df["saleDate"].dt.to_period("M")
 
-    unit = df["unit"].mode()
-    unit_name = unit.iloc[0] if len(unit) > 0 else df["unit"].iloc[0] if len(df) > 0 else "Piece"
-    single_unit_rows = df[df["unit"] == unit_name]
-    if len(single_unit_rows) != len(df):
-        df = single_unit_rows.copy()
+    unit_name = units[0]
 
     monthly = df.groupby("month")["quantity"].sum().reset_index()
     monthly.rename(columns={"month": "period", "quantity": "quantity"}, inplace=True)
+    complete_periods = pd.period_range(monthly["period"].min(), monthly["period"].max(), freq="M")
+    monthly = (monthly.set_index("period").reindex(complete_periods, fill_value=0)
+              .rename_axis("period").reset_index())
     monthly["period"] = monthly["period"].astype(str)
     monthly["unit"] = unit_name
     monthly["quantity"] = monthly["quantity"].round(3)
@@ -97,9 +103,9 @@ def validate_forecast_data(df):
             f"Insufficient historical sales data. "
             f"At least {MIN_DATA_POINTS} periods are required, found {len(df)}."
         )
-    if (df["quantity"].isnull() | (df["quantity"] < 0)).any():
+    if (df["quantity"].isnull() | ~np.isfinite(df["quantity"]) | (df["quantity"] < 0)).any():
         return False, "Sales data contains missing or negative quantities."
-    if (df["quantity"].diff().fillna(0) < 0).any() == False and df["quantity"].sum() == 0:
+    if df["quantity"].sum() == 0:
         return False, "All sales quantities are zero; forecasting is not meaningful."
     return True, None
 
@@ -119,16 +125,20 @@ def split_data(df, train_ratio=TRAIN_SPLIT):
 def calculate_mae(actual, predicted):
     actual = np.array(actual, dtype=float)
     predicted = np.array(predicted, dtype=float)
-    if len(actual) == 0:
-        return 0.0
+    if len(actual) == 0 or len(actual) != len(predicted):
+        raise ValueError("Metrics require matching, non-empty held-out observations.")
+    if not np.isfinite(actual).all() or not np.isfinite(predicted).all():
+        raise ValueError("Metrics require finite actual and predicted observations.")
     return float(np.mean(np.abs(actual - predicted)))
 
 
 def calculate_rmse(actual, predicted):
     actual = np.array(actual, dtype=float)
     predicted = np.array(predicted, dtype=float)
-    if len(actual) == 0:
-        return 0.0
+    if len(actual) == 0 or len(actual) != len(predicted):
+        raise ValueError("Metrics require matching, non-empty held-out observations.")
+    if not np.isfinite(actual).all() or not np.isfinite(predicted).all():
+        raise ValueError("Metrics require finite actual and predicted observations.")
     return float(np.sqrt(np.mean((actual - predicted) ** 2)))
 
 
@@ -199,25 +209,36 @@ def compare_models(df, models=None):
             "results": [],
         }
 
-    train, test = split_data(df)
+    values = df["quantity"].to_numpy(dtype=float)
 
     results = []
     for model_name in models:
         if model_name not in MODEL_FUNCTIONS:
             continue
         func = MODEL_FUNCTIONS[model_name]
-        train_pred = func(train)
-        test_pred = np.full(len(test), train_pred)
-        if len(test) > 0:
-            mae = calculate_mae(test, test_pred)
-            rmse = calculate_rmse(test, test_pred)
-        else:
-            mae = 0.0
-            rmse = 0.0
+        try:
+            train, test = split_data(df)
+            if len(test) == 0:
+                continue
+            # Evaluate each held-out point using only observations preceding it.
+            test_predictions = []
+            for test_index in range(len(train), len(values)):
+                prediction = float(func(values[:test_index]))
+                if not np.isfinite(prediction):
+                    raise ValueError(f"{model_name} produced a non-finite held-out prediction.")
+                test_predictions.append(prediction)
+            mae = calculate_mae(test, test_predictions)
+            rmse = calculate_rmse(test, test_predictions)
+            forecast_value = float(func(values))
+            if not np.isfinite(forecast_value):
+                raise ValueError(f"{model_name} produced a non-finite forecast prediction.")
+            forecast_value = max(0.0, forecast_value)
+        except (ValueError, TypeError, OverflowError) as error:
+            return {"success": False, "error": str(error), "forecastStatus": "Failed", "results": []}
 
         results.append({
             "modelName": model_name,
-            "predictedValue": round(train_pred, 3),
+            "predictedValue": round(forecast_value, 3),
             "mae": round(mae, 3),
             "rmse": round(rmse, 3),
             "forecastStatus": "Completed",
@@ -227,20 +248,32 @@ def compare_models(df, models=None):
     return {"success": True, "results": results, "forecastStatus": "Completed"}
 
 
-def generate_forecast(product_id, forecast_month, models=None, conn=None):
+def generate_forecast(product_id, product_unit_id, forecast_month, models=None, conn=None):
+    if not isinstance(product_id, int) or product_id <= 0 or not isinstance(product_unit_id, int) or product_unit_id <= 0:
+        return {"success": False, "error": "A positive product and product-unit identifier are required.", "forecastStatus": "Failed", "results": []}
+    if not isinstance(forecast_month, str) or len(forecast_month) != 7 or forecast_month[4] != "-" or not forecast_month[:4].isdigit() or not forecast_month[5:].isdigit() or not 1 <= int(forecast_month[5:]) <= 12:
+        return {"success": False, "error": "Forecast period must be a valid YYYY-MM month.", "forecastStatus": "Failed", "results": []}
     own_conn = conn is None
     if own_conn:
         conn = pymysql.connect(**get_db_config())
     try:
-        raw_rows = load_sales_data(product_id, conn)
+        raw_rows = load_sales_data(product_id, product_unit_id, conn)
+    finally:
+        if own_conn:
+            conn.close()
+
+    try:
         df = prepare_sales_data(raw_rows)
 
         if models is None:
             models = DEFAULT_MODELS
-        models = [m for m in models if m in MODEL_FUNCTIONS]
+        invalid_models = [model for model in models if model not in MODEL_FUNCTIONS]
+        if invalid_models:
+            return {"success": False, "error": f"Unsupported forecast model: {invalid_models[0]}", "forecastStatus": "Failed", "results": []}
 
         result = compare_models(df, models)
         result["productId"] = product_id
+        result["productUnitId"] = product_unit_id
         result["forecastDate"] = datetime.now().strftime("%Y-%m-%d")
         result["forecastPeriod"] = forecast_month
 
@@ -254,9 +287,17 @@ def generate_forecast(product_id, forecast_month, models=None, conn=None):
             result["dataPoints"] = len(df)
 
         return result
-    finally:
-        if own_conn:
-            conn.close()
+    except (ValueError, TypeError) as error:
+        return {
+            "success": False,
+            "error": str(error),
+            "forecastStatus": "Insufficient Data" if "Insufficient" in str(error) or "No sales data" in str(error) else "Failed",
+            "results": [],
+            "productId": product_id,
+            "productUnitId": product_unit_id,
+            "forecastPeriod": forecast_month,
+            "forecastDate": datetime.now().strftime("%Y-%m-%d"),
+        }
 
 
 if __name__ == "__main__":
@@ -264,10 +305,11 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Run sales forecast for a product")
     parser.add_argument("--product-id", type=int, required=True, help="Product ID")
+    parser.add_argument("--unit-id", type=int, required=True, help="Product unit ID")
     parser.add_argument("--period", type=str, required=True, help="Forecast period (YYYY-MM)")
     parser.add_argument("--models", type=str, nargs="*", help="Models to run")
     args = parser.parse_args()
 
     forecast_models = args.models if args.models else DEFAULT_MODELS
-    output = generate_forecast(args.product_id, args.period, forecast_models)
+    output = generate_forecast(args.product_id, args.unit_id, args.period, forecast_models)
     print(json.dumps(output, default=str))

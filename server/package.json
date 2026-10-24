@@ -8,6 +8,8 @@
     "dev": "node --watch src/server.js",
     "start": "node src/server.js",
     "seed:owner": "node src/scripts/seedOwner.js",
+    "db:migrate": "node src/scripts/migrateDatabase.js",
+    "db:test:reset": "node src/scripts/setupTestDb.js --reset-test-db tun_pipe_shop_test",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix"
   },

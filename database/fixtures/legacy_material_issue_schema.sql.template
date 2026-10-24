@@ -1,0 +1,113 @@
+-- NON-EXECUTED DBA TEMPLATE ONLY. Do not run from the application or test runner.
+-- First connect explicitly to tun_pipe_shop_legacy_it_20261024 and run
+-- SELECT DATABASE(); verify the result manually before executing any DDL below.
+-- This file intentionally does not CREATE, DROP, or USE a database.
+-- Synthetic fixture data only. Never substitute or copy live business records.
+
+CREATE TABLE `user` (
+  userId INT NOT NULL PRIMARY KEY,
+  username VARCHAR(100) NOT NULL UNIQUE,
+  passwordHash VARCHAR(255) NOT NULL,
+  role ENUM('Owner', 'Staff') NOT NULL,
+  status ENUM('Active', 'Inactive') NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE customer (
+  customerId INT NOT NULL PRIMARY KEY,
+  customerName VARCHAR(255) NOT NULL,
+  customerType ENUM('Retail', 'Wholesale') NOT NULL DEFAULT 'Retail',
+  status ENUM('Active', 'Inactive') NOT NULL DEFAULT 'Active'
+) ENGINE=InnoDB;
+
+CREATE TABLE product (
+  productId INT NOT NULL PRIMARY KEY,
+  productName VARCHAR(255) NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE product_unit (
+  productUnitId INT NOT NULL PRIMARY KEY,
+  productId INT NOT NULL,
+  unitName VARCHAR(100) NOT NULL,
+  CONSTRAINT fixture_fk_unit_product FOREIGN KEY (productId) REFERENCES product(productId)
+) ENGINE=InnoDB;
+
+CREATE TABLE warehouse (
+  warehouseId INT NOT NULL PRIMARY KEY,
+  warehouseName VARCHAR(255) NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE inventory (
+  productId INT NOT NULL,
+  productUnitId INT NOT NULL,
+  warehouseId INT NOT NULL,
+  quantity INT NOT NULL,
+  PRIMARY KEY (productId, productUnitId, warehouseId)
+) ENGINE=InnoDB;
+
+CREATE TABLE inventory_movement (
+  movementId INT NOT NULL PRIMARY KEY,
+  productId INT NOT NULL,
+  productUnitId INT NOT NULL,
+  warehouseId INT NOT NULL,
+  quantity INT NOT NULL,
+  movementType VARCHAR(40) NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE payment (
+  paymentId INT NOT NULL PRIMARY KEY,
+  customerId INT NOT NULL,
+  userId INT NOT NULL,
+  amount DECIMAL(12,2) NOT NULL,
+  paymentDate DATETIME NOT NULL,
+  paymentMethod VARCHAR(40) NOT NULL,
+  status VARCHAR(40) NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE material_issue (
+  issueId INT NOT NULL PRIMARY KEY,
+  customerId INT NOT NULL,
+  issueDate DATETIME NOT NULL,
+  status ENUM('Pending', 'Issued', 'Returned', 'Cancelled') NOT NULL,
+  balance DECIMAL(12,2) NOT NULL DEFAULT 0,
+  createdBy INT NULL,
+  CONSTRAINT fixture_fk_issue_customer FOREIGN KEY (customerId) REFERENCES customer(customerId),
+  CONSTRAINT fixture_fk_issue_user FOREIGN KEY (createdBy) REFERENCES `user`(userId)
+) ENGINE=InnoDB;
+
+CREATE TABLE material_issue_item (
+  issueItemId INT NOT NULL PRIMARY KEY,
+  issueId INT NOT NULL,
+  productId INT NOT NULL,
+  productUnitId INT NOT NULL,
+  issuedQuantity INT NOT NULL,
+  returnedQuantity INT NOT NULL DEFAULT 0,
+  balanceQuantity INT NOT NULL,
+  unit VARCHAR(100) NULL,
+  CONSTRAINT fixture_fk_issue_item_issue FOREIGN KEY (issueId) REFERENCES material_issue(issueId),
+  CONSTRAINT fixture_fk_issue_item_product FOREIGN KEY (productId) REFERENCES product(productId),
+  CONSTRAINT fixture_fk_issue_item_unit FOREIGN KEY (productUnitId) REFERENCES product_unit(productUnitId)
+) ENGINE=InnoDB;
+
+-- Deliberately absent: material_issue_transaction,
+-- material_issue_payment_allocation, and schema_migrations.
+-- Deliberately absent on material_issue_item: itemId, warehouseId, unitPrice.
+-- Deliberately absent on material_issue: outstandingQuantity.
+
+INSERT INTO `user` (userId, username, passwordHash, role, status)
+VALUES (910001, 'legacy-fixture-owner', 'synthetic-hash-not-used-for-authentication', 'Owner', 'Active');
+INSERT INTO customer (customerId, customerName, customerType, status)
+VALUES (910001, 'Synthetic Fixture Customer', 'Retail', 'Active');
+INSERT INTO product (productId, productName)
+VALUES (910001, 'Synthetic Fixture Pipe');
+INSERT INTO product_unit (productUnitId, productId, unitName)
+VALUES (910001, 910001, 'Synthetic Piece');
+INSERT INTO warehouse (warehouseId, warehouseName)
+VALUES (910001, 'Synthetic Fixture Warehouse');
+INSERT INTO inventory (productId, productUnitId, warehouseId, quantity)
+VALUES (910001, 910001, 910001, 23);
+-- The runbook and read-only integration harness expect this exact synthetic date.
+INSERT INTO material_issue (issueId, customerId, issueDate, status, balance, createdBy)
+VALUES (910001, 910001, '2026-10-24 00:00:00', 'Issued', 123.45, 910001);
+INSERT INTO material_issue_item
+  (issueItemId, issueId, productId, productUnitId, issuedQuantity, returnedQuantity, balanceQuantity, unit)
+VALUES (910001, 910001, 910001, 910001, 5, 1, 4, 'Synthetic Piece');

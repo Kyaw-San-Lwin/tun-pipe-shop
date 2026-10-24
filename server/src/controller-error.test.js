@@ -25,7 +25,7 @@ describe("Controller error behavior", () => {
 
   it("validateInventory rejects negative reorderLevel", () => {
     const err = validateInventory({ productId: 1, warehouseId: 1, productUnitId: 1, quantity: 10, reorderLevel: -1 });
-    assert.strictEqual(err, "Reorder level must be zero or greater.");
+    assert.strictEqual(err, "Reorder level must be zero or greater, or left blank.");
   });
 
   it("calculateStockStatus handles edge cases", () => {

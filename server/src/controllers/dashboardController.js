@@ -3,14 +3,29 @@ import { AGG_JOIN, AGG_STOCK_STATUS } from "../utils/inventorySql.js";
 import { getAllOutstandingBalances } from "../services/customerAccountService.js";
 import { getMyanmarTodayRange, getMyanmarDateISO, getMyanmarWeekStart, getMyanmarMonthStart } from "../utils/dateUtils.js";
 
+const LOW_OR_OUT_OF_STOCK = "(COALESCE(agg.totalQuantity, 0) = 0 OR (COALESCE(agg.totalQuantity, i.quantity) > 0 AND COALESCE(agg.totalQuantity, i.quantity) <= COALESCE(agg.maxReorderLevel, i.reorderLevel)))";
+
+async function getMaterialIssuePaymentExclusion() {
+  const [[{ tableExists }]] = await pool.execute(
+    `SELECT EXISTS (
+       SELECT 1 FROM information_schema.TABLES
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'material_issue_payment_allocation'
+     ) AS tableExists`,
+  );
+
+  return Number(tableExists) === 1
+    ? "AND NOT EXISTS (SELECT 1 FROM material_issue_payment_allocation mipa WHERE mipa.paymentId = p.paymentId)"
+    : "";
+}
+
 export async function getSummary(req, res, next) {
   try {
     const [[productCount]] = await pool.execute("SELECT COUNT(*) AS totalActiveProducts FROM product WHERE status = 'Active'");
     const [[warehouseCount]] = await pool.execute("SELECT COUNT(*) AS totalWarehouses FROM warehouse WHERE status = 'Active'");
     const [[inventoryCount]] = await pool.execute("SELECT COUNT(*) AS totalInventoryRecords FROM inventory");
     const [[stockCount]] = await pool.execute("SELECT COALESCE(SUM(quantity), 0) AS totalQuantity FROM inventory");
-    const [[lowStockCount]] = await pool.execute(`SELECT COUNT(*) AS lowStockItems FROM inventory i ${AGG_JOIN} WHERE COALESCE(agg.totalQuantity, i.quantity) > 0 AND COALESCE(agg.totalQuantity, i.quantity) <= COALESCE(agg.maxReorderLevel, i.reorderLevel)`);
-    const [[outOfStockCount]] = await pool.execute(`SELECT COUNT(*) AS outOfStockItems FROM inventory i ${AGG_JOIN} WHERE COALESCE(agg.totalQuantity, 0) = 0`);
+    const [[lowStockCount]] = await pool.execute(`SELECT COUNT(DISTINCT i.productId, i.productUnitId) AS lowStockItems FROM inventory i ${AGG_JOIN} WHERE COALESCE(agg.totalQuantity, i.quantity) > 0 AND COALESCE(agg.totalQuantity, i.quantity) <= COALESCE(agg.maxReorderLevel, i.reorderLevel)`);
+    const [[outOfStockCount]] = await pool.execute(`SELECT COUNT(DISTINCT i.productId, i.productUnitId) AS outOfStockItems FROM inventory i ${AGG_JOIN} WHERE COALESCE(agg.totalQuantity, 0) = 0`);
     const [[replenishmentCount]] = await pool.execute("SELECT COUNT(*) AS replenishmentNeeded FROM v_inventory_overview WHERE mainShopStatus = 'Replenish Main Shop' COLLATE utf8mb4_0900_ai_ci");
     const [stockByStatusRows] = await pool.execute(
       `SELECT ${AGG_STOCK_STATUS}, COUNT(*) AS itemCount FROM inventory i ${AGG_JOIN} GROUP BY stockStatus ORDER BY stockStatus`,
@@ -107,8 +122,9 @@ export async function getSummary(req, res, next) {
         WHERE s.saleType = 'Wholesale' AND s.status IN ('Draft', 'Pending', 'Confirmed')`,
      );
 
+      const paymentExclusion = await getMaterialIssuePaymentExclusion();
       const [[outstandingBalance]] = await pool.execute(
-        `SELECT COALESCE(SUM(outstandingBalance), 0) AS outstanding FROM (SELECT c.customerId, COALESCE(sales.totalSales, 0) AS totalSales, COALESCE(payments.totalPayments, 0) AS totalPayments, COALESCE(returns.totalReturns, 0) AS totalReturns, (COALESCE(sales.totalSales, 0) - COALESCE(payments.totalPayments, 0) - COALESCE(returns.totalReturns, 0)) AS outstandingBalance FROM customer c LEFT JOIN (SELECT customerId, COALESCE(SUM(totalAmount), 0) AS totalSales FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed' GROUP BY customerId) sales ON sales.customerId = c.customerId LEFT JOIN (SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS totalPayments FROM payment p WHERE p.status = 'Completed' GROUP BY p.customerId) payments ON payments.customerId = c.customerId LEFT JOIN (SELECT s.customerId, COALESCE(SUM(sr.totalAmount), 0) AS totalReturns FROM sales_return sr JOIN sale s ON s.saleId = sr.saleId WHERE sr.status = 'Completed' GROUP BY s.customerId) returns ON returns.customerId = c.customerId HAVING outstandingBalance > 0) AS perCustomer`,
+        `SELECT COALESCE(SUM(outstandingBalance), 0) AS outstanding FROM (SELECT c.customerId, COALESCE(sales.totalSales, 0) AS totalSales, COALESCE(payments.totalPayments, 0) AS totalPayments, COALESCE(returns.totalReturns, 0) AS totalReturns, (COALESCE(sales.totalSales, 0) - COALESCE(payments.totalPayments, 0) - COALESCE(returns.totalReturns, 0)) AS outstandingBalance FROM customer c LEFT JOIN (SELECT customerId, COALESCE(SUM(totalAmount), 0) AS totalSales FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed' GROUP BY customerId) sales ON sales.customerId = c.customerId LEFT JOIN (SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS totalPayments FROM payment p WHERE p.status = 'Completed' ${paymentExclusion} GROUP BY p.customerId) payments ON payments.customerId = c.customerId LEFT JOIN (SELECT s.customerId, COALESCE(SUM(sr.totalAmount), 0) AS totalReturns FROM sales_return sr JOIN sale s ON s.saleId = sr.saleId WHERE sr.status = 'Completed' GROUP BY s.customerId) returns ON returns.customerId = c.customerId HAVING outstandingBalance > 0) AS perCustomer`,
       );
 
       return res.json({
@@ -212,18 +228,17 @@ export async function getLowStockItems(req, res, next) {
     const pageSize = Number(limit);
     const currentPage = Number(page);
     const offset = (currentPage - 1) * pageSize;
-    const conditions = ["COALESCE(agg.totalQuantity, i.quantity) > 0", "COALESCE(agg.totalQuantity, i.quantity) <= COALESCE(agg.maxReorderLevel, i.reorderLevel)"];
+    const conditions = [LOW_OR_OUT_OF_STOCK];
     const values = [];
     if (warehouseId !== undefined && warehouseId !== "") {
       const parsed = Number.isInteger(Number(warehouseId)) && Number(warehouseId) > 0 ? Number(warehouseId) : null;
       if (!parsed) return res.status(400).json({ message: "Invalid warehouse filter." });
-      conditions.push("i.warehouseId = ?");
+      conditions.push("EXISTS (SELECT 1 FROM inventory filtered WHERE filtered.productId = i.productId AND filtered.productUnitId = i.productUnitId AND filtered.warehouseId = ?)");
       values.push(parsed);
     }
     const [[countResult]] = await pool.execute(
-      `SELECT COUNT(*) AS total FROM inventory i
+      `SELECT COUNT(DISTINCT i.productId, i.productUnitId) AS total FROM inventory i
        JOIN product p ON p.productId = i.productId
-       JOIN warehouse w ON w.warehouseId = i.warehouseId
        JOIN product_unit pu ON pu.productUnitId = i.productUnitId
        ${AGG_JOIN}
        WHERE ${conditions.join(" AND ")}`,
@@ -232,16 +247,23 @@ export async function getLowStockItems(req, res, next) {
     const totalItems = countResult.total;
     const totalPages = Math.ceil(totalItems / pageSize);
     const [items] = await pool.execute(
-      `SELECT i.inventoryId, i.productId, p.productName, i.warehouseId, w.warehouseName,
-              i.productUnitId, pu.unitName AS unit, i.quantity, i.reorderLevel,
-              ${AGG_STOCK_STATUS}, i.updatedAt
+      `SELECT MIN(i.inventoryId) AS inventoryId, i.productId, p.productName,
+              NULL AS warehouseId, 'All warehouses' AS warehouseName,
+              i.productUnitId, pu.unitName AS unit, SUM(i.quantity) AS quantity,
+              MAX(i.reorderLevel) AS reorderLevel,
+              CASE
+                WHEN MAX(agg.totalQuantity) = 0 THEN 'Out of Stock'
+                WHEN MAX(agg.totalQuantity) <= MAX(COALESCE(agg.maxReorderLevel, i.reorderLevel)) THEN 'Low Stock'
+                ELSE 'Available'
+              END AS stockStatus,
+              MAX(i.updatedAt) AS updatedAt
        FROM inventory i
        JOIN product p ON p.productId = i.productId
-       JOIN warehouse w ON w.warehouseId = i.warehouseId
        JOIN product_unit pu ON pu.productUnitId = i.productUnitId
        ${AGG_JOIN}
        WHERE ${conditions.join(" AND ")}
-       ORDER BY p.productName, w.warehouseName
+       GROUP BY i.productId, p.productName, i.productUnitId, pu.unitName
+       ORDER BY p.productName, pu.unitName
        LIMIT ? OFFSET ?`,
       [...values, pageSize, offset],
     );
@@ -415,6 +437,7 @@ export async function getLatestForecasts(req, res, next) {
 
 export async function getAllDashboardData(req, res, next) {
   try {
+    const paymentExclusion = await getMaterialIssuePaymentExclusion();
     const lowStockLimit = Number(req.query["low-stock-limit"] || req.query.limit || 10);
     const lowStockPage = Number(req.query["low-stock-page"] || req.query.page || 1);
     const lowStockOffset = (lowStockPage - 1) * lowStockLimit;
@@ -496,8 +519,8 @@ pendingOrders,
       pool.execute("SELECT COUNT(*) AS totalWarehouses FROM warehouse WHERE status = 'Active'"),
       pool.execute("SELECT COUNT(*) AS totalInventoryRecords FROM inventory"),
       pool.execute("SELECT COALESCE(SUM(quantity), 0) AS totalQuantity FROM inventory"),
-      pool.execute(`SELECT COUNT(*) AS lowStockItems FROM inventory i ${AGG_JOIN} WHERE COALESCE(agg.totalQuantity, i.quantity) > 0 AND COALESCE(agg.totalQuantity, i.quantity) <= COALESCE(agg.maxReorderLevel, i.reorderLevel)`),
-      pool.execute(`SELECT COUNT(*) AS outOfStockItems FROM inventory i ${AGG_JOIN} WHERE COALESCE(agg.totalQuantity, 0) = 0`),
+      pool.execute(`SELECT COUNT(DISTINCT i.productId, i.productUnitId) AS lowStockItems FROM inventory i ${AGG_JOIN} WHERE COALESCE(agg.totalQuantity, i.quantity) > 0 AND COALESCE(agg.totalQuantity, i.quantity) <= COALESCE(agg.maxReorderLevel, i.reorderLevel)`),
+      pool.execute(`SELECT COUNT(DISTINCT i.productId, i.productUnitId) AS outOfStockItems FROM inventory i ${AGG_JOIN} WHERE COALESCE(agg.totalQuantity, 0) = 0`),
       pool.execute(`SELECT ${AGG_STOCK_STATUS}, COUNT(*) AS itemCount FROM inventory i ${AGG_JOIN} GROUP BY stockStatus ORDER BY stockStatus`),
       pool.execute("SELECT w.warehouseId, w.warehouseName, COUNT(i.inventoryId) AS inventoryRecords, COALESCE(SUM(i.quantity), 0) AS quantity FROM warehouse w LEFT JOIN inventory i ON i.warehouseId = w.warehouseId GROUP BY w.warehouseId, w.warehouseName ORDER BY w.warehouseName"),
       pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND saleDate < ? AND status = 'Completed'", [todayStart, todayEnd]),
@@ -519,15 +542,15 @@ pendingOrders,
       pool.execute("SELECT COUNT(*) AS count, COALESCE(SUM(balance), 0) AS balance FROM material_issue WHERE status != 'Returned'"),
       pool.execute("SELECT COUNT(*) AS count FROM external_procurement WHERE status IN ('Requested', 'Approved')"),
       pool.execute(`SELECT COUNT(*) AS count, COALESCE(SUM(s.totalAmount), 0) AS totalAmount FROM sale s WHERE s.saleType = 'Wholesale' AND s.status IN ('Draft', 'Pending', 'Confirmed')`),
-pool.execute(`SELECT COALESCE(SUM(outstandingBalance), 0) AS total FROM (SELECT c.customerId, COALESCE(sales.totalSales, 0) AS totalSales, COALESCE(payments.totalPayments, 0) AS totalPayments, COALESCE(returns.totalReturns, 0) AS totalReturns, (COALESCE(sales.totalSales, 0) - COALESCE(payments.totalPayments, 0) - COALESCE(returns.totalReturns, 0)) AS outstandingBalance FROM customer c LEFT JOIN (SELECT customerId, COALESCE(SUM(totalAmount), 0) AS totalSales FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed' GROUP BY customerId) sales ON sales.customerId = c.customerId LEFT JOIN (SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS totalPayments FROM payment p WHERE p.status = 'Completed' GROUP BY p.customerId) payments ON payments.customerId = c.customerId LEFT JOIN (SELECT s.customerId, COALESCE(SUM(sr.totalAmount), 0) AS totalReturns FROM sales_return sr JOIN sale s ON s.saleId = sr.saleId WHERE sr.status = 'Completed' GROUP BY s.customerId) returns ON returns.customerId = c.customerId HAVING outstandingBalance > 0) AS sub`),
+pool.execute(`SELECT COALESCE(SUM(outstandingBalance), 0) AS total FROM (SELECT c.customerId, COALESCE(sales.totalSales, 0) AS totalSales, COALESCE(payments.totalPayments, 0) AS totalPayments, COALESCE(returns.totalReturns, 0) AS totalReturns, (COALESCE(sales.totalSales, 0) - COALESCE(payments.totalPayments, 0) - COALESCE(returns.totalReturns, 0)) AS outstandingBalance FROM customer c LEFT JOIN (SELECT customerId, COALESCE(SUM(totalAmount), 0) AS totalSales FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed' GROUP BY customerId) sales ON sales.customerId = c.customerId LEFT JOIN (SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS totalPayments FROM payment p WHERE p.status = 'Completed' ${paymentExclusion} GROUP BY p.customerId) payments ON payments.customerId = c.customerId LEFT JOIN (SELECT s.customerId, COALESCE(SUM(sr.totalAmount), 0) AS totalReturns FROM sales_return sr JOIN sale s ON s.saleId = sr.saleId WHERE sr.status = 'Completed' GROUP BY s.customerId) returns ON returns.customerId = c.customerId HAVING outstandingBalance > 0) AS sub`),
         pool.execute(`SELECT DATE_FORMAT(s.saleDate, '%Y-%m') AS month, SUM(CASE WHEN s.saleType = 'Retail' THEN s.totalAmount ELSE 0 END) AS retailSales, SUM(CASE WHEN s.saleType = 'Wholesale' THEN s.totalAmount ELSE 0 END) AS wholesaleSales, SUM(s.totalAmount) AS totalSales, COUNT(*) AS saleCount FROM sale s WHERE s.status = 'Completed' GROUP BY DATE_FORMAT(s.saleDate, '%Y-%m') ORDER BY month DESC LIMIT ?`, [monthLimit]),
         pool.execute(`SELECT si.productId, p.productName, SUM(si.quantity) AS totalQuantity, SUM(si.subtotal) AS totalValue, pu.unitName AS unit FROM sale_item si JOIN sale s ON s.saleId = si.saleId AND s.status = 'Completed' JOIN product p ON p.productId = si.productId JOIN product_unit pu ON pu.productUnitId = si.productUnitId GROUP BY si.productId, p.productName, pu.unitName ORDER BY totalValue DESC LIMIT ?`, [productLimit]),
-      pool.execute(`SELECT COUNT(*) AS total FROM inventory i JOIN product p ON p.productId = i.productId JOIN warehouse w ON w.warehouseId = i.warehouseId JOIN product_unit pu ON pu.productUnitId = i.productUnitId ${AGG_JOIN} WHERE COALESCE(agg.totalQuantity, i.quantity) > 0 AND COALESCE(agg.totalQuantity, i.quantity) <= COALESCE(agg.maxReorderLevel, i.reorderLevel)`),
-      pool.execute(       `SELECT i.inventoryId, i.productId, p.productName, i.warehouseId, w.warehouseName, i.productUnitId, pu.unitName AS unit, i.quantity, i.reorderLevel, ${AGG_STOCK_STATUS}, i.updatedAt FROM inventory i JOIN product p ON p.productId = i.productId JOIN warehouse w ON w.warehouseId = i.warehouseId JOIN product_unit pu ON pu.productUnitId = i.productUnitId ${AGG_JOIN} WHERE COALESCE(agg.totalQuantity, i.quantity) > 0 AND COALESCE(agg.totalQuantity, i.quantity) <= COALESCE(agg.maxReorderLevel, i.reorderLevel) ORDER BY p.productName, w.warehouseName LIMIT ? OFFSET ?`, [lowStockLimit, lowStockOffset]),
+      pool.execute(`SELECT COUNT(DISTINCT i.productId, i.productUnitId) AS total FROM inventory i JOIN product p ON p.productId = i.productId JOIN product_unit pu ON pu.productUnitId = i.productUnitId ${AGG_JOIN} WHERE ${LOW_OR_OUT_OF_STOCK}`),
+      pool.execute(`SELECT MIN(i.inventoryId) AS inventoryId, i.productId, p.productName, NULL AS warehouseId, 'All warehouses' AS warehouseName, i.productUnitId, pu.unitName AS unit, SUM(i.quantity) AS quantity, MAX(i.reorderLevel) AS reorderLevel, CASE WHEN MAX(agg.totalQuantity) = 0 THEN 'Out of Stock' WHEN MAX(agg.totalQuantity) <= MAX(COALESCE(agg.maxReorderLevel, i.reorderLevel)) THEN 'Low Stock' ELSE 'Available' END AS stockStatus, MAX(i.updatedAt) AS updatedAt FROM inventory i JOIN product p ON p.productId = i.productId JOIN product_unit pu ON pu.productUnitId = i.productUnitId ${AGG_JOIN} WHERE ${LOW_OR_OUT_OF_STOCK} GROUP BY i.productId, p.productName, i.productUnitId, pu.unitName ORDER BY p.productName, pu.unitName LIMIT ? OFFSET ?`, [lowStockLimit, lowStockOffset]),
       pool.execute(`SELECT COUNT(*) AS total FROM sale s WHERE s.saleType = 'Wholesale' AND s.status IN ('Draft', 'Pending', 'Confirmed')`),
       pool.execute(`SELECT s.saleId, s.saleDate, s.customerId, c.customerName, s.totalAmount, d.status AS deliveryStatus FROM sale s LEFT JOIN customer c ON c.customerId = s.customerId LEFT JOIN delivery d ON d.saleId = s.saleId AND d.status IN ('Pending', 'In Transit') WHERE s.saleType = 'Wholesale' AND s.status IN ('Draft', 'Pending', 'Confirmed') ORDER BY s.saleDate DESC, s.saleId DESC LIMIT ? OFFSET ?`, [ordersLimit, ordersOffset]),
-      pool.execute(`SELECT COUNT(*) AS total FROM (SELECT c.customerId, COALESCE(sales.totalSales, 0) AS totalSales, COALESCE(payments.totalPayments, 0) AS totalPayments, COALESCE(returns.totalReturns, 0) AS totalReturns, (COALESCE(sales.totalSales, 0) - COALESCE(payments.totalPayments, 0) - COALESCE(returns.totalReturns, 0)) AS outstandingBalance FROM customer c LEFT JOIN (SELECT customerId, COALESCE(SUM(totalAmount), 0) AS totalSales FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed' GROUP BY customerId) sales ON sales.customerId = c.customerId LEFT JOIN (SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS totalPayments FROM payment p WHERE p.status = 'Completed' GROUP BY p.customerId) payments ON payments.customerId = c.customerId LEFT JOIN (SELECT s.customerId, COALESCE(SUM(sr.totalAmount), 0) AS totalReturns FROM sales_return sr JOIN sale s ON s.saleId = sr.saleId WHERE sr.status = 'Completed' GROUP BY s.customerId) returns ON returns.customerId = c.customerId HAVING outstandingBalance > 0) AS sub`),
-      pool.execute(`SELECT c.customerId, c.customerName, c.customerType, COALESCE(sales.totalSales, 0) AS totalSales, COALESCE(payments.totalPayments, 0) AS totalPayments, COALESCE(returns.totalReturns, 0) AS totalReturns, (COALESCE(sales.totalSales, 0) - COALESCE(payments.totalPayments, 0) - COALESCE(returns.totalReturns, 0)) AS outstandingBalance FROM customer c LEFT JOIN (SELECT customerId, COALESCE(SUM(totalAmount), 0) AS totalSales FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed' GROUP BY customerId) sales ON sales.customerId = c.customerId LEFT JOIN (SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS totalPayments FROM payment p WHERE p.status = 'Completed' GROUP BY p.customerId) payments ON payments.customerId = c.customerId LEFT JOIN (SELECT s.customerId, COALESCE(SUM(sr.totalAmount), 0) AS totalReturns FROM sales_return sr JOIN sale s ON s.saleId = sr.saleId WHERE sr.status = 'Completed' GROUP BY s.customerId) returns ON returns.customerId = c.customerId HAVING outstandingBalance > 0 ORDER BY outstandingBalance DESC, c.customerName LIMIT ? OFFSET ?`, [balancesLimit, balancesOffset]),
+      pool.execute(`SELECT COUNT(*) AS total FROM (SELECT c.customerId, COALESCE(sales.totalSales, 0) AS totalSales, COALESCE(payments.totalPayments, 0) AS totalPayments, COALESCE(returns.totalReturns, 0) AS totalReturns, (COALESCE(sales.totalSales, 0) - COALESCE(payments.totalPayments, 0) - COALESCE(returns.totalReturns, 0)) AS outstandingBalance FROM customer c LEFT JOIN (SELECT customerId, COALESCE(SUM(totalAmount), 0) AS totalSales FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed' GROUP BY customerId) sales ON sales.customerId = c.customerId LEFT JOIN (SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS totalPayments FROM payment p WHERE p.status = 'Completed' ${paymentExclusion} GROUP BY p.customerId) payments ON payments.customerId = c.customerId LEFT JOIN (SELECT s.customerId, COALESCE(SUM(sr.totalAmount), 0) AS totalReturns FROM sales_return sr JOIN sale s ON s.saleId = sr.saleId WHERE sr.status = 'Completed' GROUP BY s.customerId) returns ON returns.customerId = c.customerId HAVING outstandingBalance > 0) AS sub`),
+      pool.execute(`SELECT c.customerId, c.customerName, c.customerType, COALESCE(sales.totalSales, 0) AS totalSales, COALESCE(payments.totalPayments, 0) AS totalPayments, COALESCE(returns.totalReturns, 0) AS totalReturns, (COALESCE(sales.totalSales, 0) - COALESCE(payments.totalPayments, 0) - COALESCE(returns.totalReturns, 0)) AS outstandingBalance FROM customer c LEFT JOIN (SELECT customerId, COALESCE(SUM(totalAmount), 0) AS totalSales FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed' GROUP BY customerId) sales ON sales.customerId = c.customerId LEFT JOIN (SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS totalPayments FROM payment p WHERE p.status = 'Completed' ${paymentExclusion} GROUP BY p.customerId) payments ON payments.customerId = c.customerId LEFT JOIN (SELECT s.customerId, COALESCE(SUM(sr.totalAmount), 0) AS totalReturns FROM sales_return sr JOIN sale s ON s.saleId = sr.saleId WHERE sr.status = 'Completed' GROUP BY s.customerId) returns ON returns.customerId = c.customerId HAVING outstandingBalance > 0 ORDER BY outstandingBalance DESC, c.customerName LIMIT ? OFFSET ?`, [balancesLimit, balancesOffset]),
       pool.execute(`SELECT COUNT(*) AS total FROM sales_return sr JOIN user u ON u.userId = sr.processedBy WHERE sr.status = 'Completed'`),
       pool.execute(`SELECT sr.returnId, sr.saleId, sr.returnDate, sr.totalAmount, sr.reason, sr.status, c.customerName, u.username AS processedByName FROM sales_return sr JOIN user u ON u.userId = sr.processedBy LEFT JOIN sale s ON s.saleId = sr.saleId LEFT JOIN customer c ON c.customerId = s.customerId WHERE sr.status = 'Completed' ORDER BY sr.returnDate DESC, sr.returnId DESC LIMIT ? OFFSET ?`, [returnsLimit, returnsOffset]),
       pool.execute(`SELECT COUNT(*) AS total FROM delivery d WHERE d.status IN ('Pending', 'In Transit')`),

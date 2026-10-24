@@ -53,6 +53,9 @@ const statusConfig = {
      "In Progress": { class: "badge-cyan", text: "In Progress" },
      Completed: { class: "badge-green", text: "Completed" },
      Delivered: { class: "badge-green", text: "Delivered" },
+     "Partially Delivered": { class: "badge-cyan", text: "Partially Delivered" },
+     "Legacy deliveries unallocated": { class: "badge-amber", text: "Legacy quantity unallocated" },
+     "Not Assigned": { class: "badge-slate", text: "Not Assigned" },
      Failed: { class: "badge-red", text: "Failed" },
    },
    order: {

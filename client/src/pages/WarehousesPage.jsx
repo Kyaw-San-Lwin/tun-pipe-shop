@@ -188,9 +188,6 @@ export default function WarehousesPage() {
         </div>
       )}
 
-      {message && <Alert type="success" dismissible onDismiss={() => setMessage("")} className="mt-4">{message}</Alert>}
-      {error && <Alert type="error" dismissible onDismiss={() => setError("")} className="mt-4">{error}</Alert>}
-
       <div className="mt-6 grid gap-3 rounded-xl bg-white p-4 shadow md:grid-cols-2">
         <Select
           value={statusFilter}
@@ -238,8 +235,10 @@ export default function WarehousesPage() {
                   <td className="px-6 py-4">{warehouse.warehouseType}</td>
                   <td className="px-6 py-4"><StatusBadge status={warehouse.status} /></td>
                   <td className="px-6 py-4">
-                    <Button variant="ghost" size="sm" className="mr-2" onClick={() => { setSelected(warehouse); setOpen(true); }}>Edit</Button>
-                    <Button variant="destructive" size="sm" onClick={() => toggle(warehouse)}>{warehouse.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button variant="outline" size="sm" onClick={() => { setSelected(warehouse); setOpen(true); }}>Edit</Button>
+                      <Button variant="destructive" size="sm" onClick={() => toggle(warehouse)}>{warehouse.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                    </div>
                   </td>
                 </tr>
               ))}

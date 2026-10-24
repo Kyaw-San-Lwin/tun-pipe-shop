@@ -14,6 +14,7 @@ import {
   getMaxReorderLevel,
   reconcileStock,
   getAllWarehouseReconciliation,
+  resolveInventoryQuantity,
 } from "../src/services/stockService.js";
 
 function makeMockConnection(config = {}) {
@@ -99,6 +100,16 @@ function makeStatefulMockConnection(config = {}) {
         return [{ insertId: movement.movementId }];
       }
 
+      if (sql.includes("INSERT INTO inventory") && sql.includes("ON DUPLICATE KEY UPDATE")) {
+        let record = state.records.find((r) => r.productId === params[0] && r.productUnitId === params[2] && r.warehouseId === params[1]);
+        if (!record) {
+          record = { inventoryId: state.records.length + 100, productId: params[0], warehouseId: params[1], productUnitId: params[2], quantity: 0, reorderLevel: 0, updatedBy: params[3] };
+          state.records.push(record);
+          state.inserts.push({ sql, params });
+        }
+        return [{ insertId: record.inventoryId }];
+      }
+
       if (sql.includes("INSERT INTO inventory")) {
         const newRecord = {
           inventoryId: state.records.length + 100,
@@ -129,6 +140,12 @@ function makeStatefulMockConnection(config = {}) {
         const record = state.records.find(
           (r) => r.productId === productId && r.productUnitId === productUnitId && r.warehouseId === warehouseId,
         );
+        return record ? [[record]] : [[]];
+      }
+
+      if (sql.includes("FROM inventory WHERE productId") && sql.includes("FOR UPDATE")) {
+        const [productId, productUnitId, warehouseId] = params || [];
+        const record = state.records.find((r) => r.productId === productId && r.productUnitId === productUnitId && r.warehouseId === warehouseId);
         return record ? [[record]] : [[]];
       }
 
@@ -182,6 +199,66 @@ function makeStatefulMockConnection(config = {}) {
   };
   return connection;
 }
+
+describe("resolveInventoryQuantity", () => {
+  function policyConnection(policy) {
+    return { execute: async () => [[policy]] };
+  }
+
+  it("uses the selected inventory unit as factor one", async () => {
+    const snapshot = await resolveInventoryQuantity(policyConnection({
+      inventoryTrackingStatus: "Tracked", inventoryUnitId: 10, inventoryUnitsPerUnit: null,
+    }), { productId: 2, productUnitId: 10, quantity: 3 });
+    assert.deepEqual(snapshot, {
+      trackingStatus: "Tracked", inventoryUnitId: 10, inventoryUnitsPerUnit: 1, inventoryQuantity: 3,
+    });
+  });
+
+  it("converts using the explicit product-specific factor", async () => {
+    const snapshot = await resolveInventoryQuantity(policyConnection({
+      inventoryTrackingStatus: "Tracked", inventoryUnitId: 10, inventoryUnitsPerUnit: 120,
+    }), { productId: 2, productUnitId: 11, quantity: 0.5 });
+    assert.equal(snapshot.inventoryUnitId, 10);
+    assert.equal(snapshot.inventoryUnitsPerUnit, 120);
+    assert.equal(snapshot.inventoryQuantity, 60);
+  });
+
+  it("rejects cross-unit stock changes without a verified conversion", async () => {
+    await assert.rejects(
+      resolveInventoryQuantity(policyConnection({
+        inventoryTrackingStatus: "Tracked", inventoryUnitId: 10, inventoryUnitsPerUnit: null,
+      }), { productId: 2, productUnitId: 11, quantity: 1 }),
+      /No verified conversion/,
+    );
+  });
+
+  it("does not resolve or create stock for an explicitly untracked product", async () => {
+    const snapshot = await resolveInventoryQuantity(policyConnection({
+      inventoryTrackingStatus: "Untracked", inventoryUnitId: null, inventoryUnitsPerUnit: null,
+    }), { productId: 2, productUnitId: 11, quantity: 4 });
+    assert.deepEqual(snapshot, {
+      trackingStatus: "Untracked", inventoryUnitId: null, inventoryUnitsPerUnit: null, inventoryQuantity: null,
+    });
+  });
+
+  it("rejects conversions that exceed inventory precision instead of rounding", async () => {
+    await assert.rejects(
+      resolveInventoryQuantity(policyConnection({
+        inventoryTrackingStatus: "Tracked", inventoryUnitId: 10, inventoryUnitsPerUnit: 0.333333,
+      }), { productId: 2, productUnitId: 11, quantity: 1 }),
+      /0.001-unit precision/,
+    );
+  });
+
+  it("preserves legacy same-unit behavior for unconfigured products", async () => {
+    const snapshot = await resolveInventoryQuantity(policyConnection({
+      inventoryTrackingStatus: "Unconfigured", inventoryUnitId: null, inventoryUnitsPerUnit: null,
+    }), { productId: 2, productUnitId: 11, quantity: 1.5 });
+    assert.equal(snapshot.trackingStatus, "Unconfigured");
+    assert.equal(snapshot.inventoryUnitId, 11);
+    assert.equal(snapshot.inventoryQuantity, 1.5);
+  });
+});
 
 describe("validateMovementType", () => {
   it("accepts all valid movement types", () => {
@@ -371,6 +448,8 @@ describe("addStock", () => {
     const updateCall = conn.getCalls().find((c) => c.sql.includes("UPDATE inventory SET quantity"));
     assert.ok(updateCall);
     assert.strictEqual(updateCall.params[0], 15);
+    assert.ok(conn.getCalls().some((call) => call.sql.includes("ON DUPLICATE KEY UPDATE")));
+    assert.ok(conn.getCalls().some((call) => call.sql.includes("FOR UPDATE") && call.sql.includes("FROM inventory WHERE productId")));
   });
 
   it("creates new inventory when none exists", async () => {

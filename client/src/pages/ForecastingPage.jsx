@@ -10,6 +10,7 @@ import {
   Modal,
   PageHeader,
   StatusBadge,
+  Select,
 } from "../components";
 
 const validModels = [
@@ -35,6 +36,12 @@ function formatNumber(value) {
   });
 }
 
+function formatMetric(value) {
+  return value === null || value === undefined || !Number.isFinite(Number(value))
+    ? "—"
+    : formatNumber(value);
+}
+
 function formatDate(value) {
   if (!value) return "\u2014";
   return new Date(value).toLocaleDateString("en-MM", {
@@ -47,6 +54,7 @@ function formatDate(value) {
 function ForecastModal({ product, onClose, onRun }) {
   const [period, setPeriod] = useState(currentPeriod);
   const [models, setModels] = useState([]);
+  const [productUnitId, setProductUnitId] = useState(String(product.units?.[0]?.productUnitId || ""));
   const [submitting, setSubmitting] = useState(false);
 
   const allModels = validModels.map((m) => m.value);
@@ -67,7 +75,7 @@ function ForecastModal({ product, onClose, onRun }) {
     }
     setSubmitting(true);
     const selected = models.length > 0 ? models : allModels;
-    onRun({ period, models: selected }).finally(() => setSubmitting(false));
+    onRun({ period, models: selected, productUnitId: Number(productUnitId) }).finally(() => setSubmitting(false));
   }
 
   return (
@@ -86,7 +94,16 @@ function ForecastModal({ product, onClose, onRun }) {
       }
     >
       <form id="forecast-form" onSubmit={submit} className="space-y-4">
+        <Select
+          id="forecast-product-unit"
+          label="Product unit"
+          value={productUnitId}
+          onChange={(event) => setProductUnitId(event.target.value)}
+          options={(product.units || []).map((unit) => ({ value: unit.productUnitId, label: unit.unit }))}
+          required
+        />
         <Input
+          id="forecast-period"
           label="Forecast period"
           type="month"
           value={period}
@@ -265,8 +282,8 @@ function ForecastComparison({ forecasts, onClose, productName }) {
       {bestResult && bestResult.forecastStatus === "Completed" && (
         <Alert type="success" className="mb-4">
           <strong>Best model:</strong> {bestResult.modelName} with predicted value of{" "}
-          {formatNumber(bestResult.predictedValue)} units (MAE: {bestResult.mae ? formatNumber(bestResult.mae) : "\u2014"},
-          RMSE: {bestResult.rmse ? formatNumber(bestResult.rmse) : "\u2014"}).
+          {formatNumber(bestResult.predictedValue)} units (MAE: {formatMetric(bestResult.mae)},
+          RMSE: {formatMetric(bestResult.rmse)}).
         </Alert>
       )}
 
@@ -294,9 +311,9 @@ function ForecastComparison({ forecasts, onClose, productName }) {
           <thead className="bg-slate-50 text-sm text-slate-600">
             <tr>
               <th className="px-6 py-4">Model</th>
-              <th className="px-6 py-4">Predicted Value</th>
-              <th className="px-6 py-4">MAE</th>
-              <th className="px-6 py-4">RMSE</th>
+              <th className="px-6 py-4">Estimated demand</th>
+              <th className="px-6 py-4"><abbr title="Mean Absolute Error: average absolute difference between predictions and observed quantities">MAE</abbr></th>
+              <th className="px-6 py-4"><abbr title="Root Mean Squared Error: prediction error measure that gives larger errors more weight">RMSE</abbr></th>
               <th className="px-6 py-4">Status</th>
               <th className="px-6 py-4">Generated</th>
             </tr>
@@ -311,8 +328,8 @@ function ForecastComparison({ forecasts, onClose, productName }) {
                     {isBest && <span className="ml-2 text-xs text-green-600">\u2713 Best</span>}
                   </td>
                   <td className="px-6 py-4">{formatNumber(f.predictedValue)}</td>
-                  <td className="px-6 py-4">{f.mae ? formatNumber(f.mae) : "\u2014"}</td>
-                  <td className="px-6 py-4">{f.rmse ? formatNumber(f.rmse) : "\u2014"}</td>
+                  <td className="px-6 py-4">{formatMetric(f.mae)}</td>
+                  <td className="px-6 py-4">{formatMetric(f.rmse)}</td>
                   <td className="px-6 py-4"><StatusBadge status={f.forecastStatus} /></td>
                   <td className="px-6 py-4">{formatDate(f.forecastDate)}</td>
                 </tr>
@@ -325,8 +342,8 @@ function ForecastComparison({ forecasts, onClose, productName }) {
       <div className="mt-6 rounded-lg bg-slate-50 p-4">
         <h4 className="text-sm font-semibold text-slate-800 mb-2">Business Context</h4>
         <p className="text-sm text-slate-600">
-          Use the best-performing model's prediction as your demand forecast for{" "}
-          {sortedForecasts[0]?.forecastPeriod || "\u2014"}. Compare this against
+          These are estimates based on historical sales, not guaranteed demand. Lower MAE and RMSE indicate smaller errors on evaluated data. Use the forecast for{" "}
+          {sortedForecasts[0]?.forecastPeriod || "\u2014"}. Compare it against
           current inventory levels in the Inventory page to determine reorder needs.
           Models with lower MAE and RMSE values are more accurate.
         </p>
@@ -381,11 +398,12 @@ export default function ForecastingPage() {
     return () => { active = false; };
   }, []);
 
-  async function loadProductHistory(productId) {
+  async function loadProductHistory(productId, productUnitId) {
     setLoadingHistory(true);
     try {
-      const data = await apiRequest(`/forecast/products/${productId}`);
+      const data = await apiRequest(`/forecast/products/${productId}?productUnitId=${productUnitId}`);
       setSalesHistory(data.historicalData);
+      setSelectedProduct({ ...selectedProduct, ...data.product });
       setHistoryModalOpen(true);
     } catch (requestError) {
       setError(requestError.message);
@@ -394,10 +412,10 @@ export default function ForecastingPage() {
     }
   }
 
-  async function loadProductForecasts(productId) {
+  async function loadProductForecasts(productId, productUnitId) {
     setLoadingHistory(true);
     try {
-      const data = await apiRequest(`/forecast/compare/${productId}`);
+      const data = await apiRequest(`/forecast/compare/${productId}?productUnitId=${productUnitId}`);
       setProductForecasts(data.forecasts);
       setComparisonModalOpen(true);
     } catch (requestError) {
@@ -407,30 +425,23 @@ export default function ForecastingPage() {
     }
   }
 
-  async function runForecast({ period, models }) {
+  async function runForecast({ period, models, productUnitId }) {
     try {
       await apiRequest("/forecast/run", {
         method: "POST",
         body: JSON.stringify({
           productId: selectedProduct.productId,
+          productUnitId,
           forecastPeriod: period,
           models,
         }),
       });
-      setMessage(`Forecast generated for ${selectedProduct.productName}.`);
+      setMessage(`Forecast generated for ${selectedProduct.productName} (${selectedProduct.units?.find((unit) => Number(unit.productUnitId) === productUnitId)?.unit || "selected unit"}).`);
       setForecastModalOpen(false);
       const data = await apiRequest("/forecast/results");
       setForecasts(data.forecasts);
     } catch (requestError) {
-      const msg = requestError.message;
-      if (msg.includes("Python") || msg.includes("python") || msg.includes("spawn")) {
-        setError(
-          "Forecast generation requires a Python environment. Run the seed script " +
-          "(server/src/scripts/generate_forecasts.mjs) to populate forecast data directly.",
-        );
-      } else {
-        setError(msg);
-      }
+      setError(requestError.message);
     }
   }
 
@@ -510,8 +521,12 @@ export default function ForecastingPage() {
                   <tr key={product.productId}>
                     <td className="px-6 py-4 font-medium">{product.productName}</td>
                     <td className="px-6 py-4">{product.categoryName || "\u2014"}</td>
-                    <td className="px-6 py-4">{product.monthsOfData}</td>
-                    <td className="px-6 py-4">{formatNumber(product.totalQuantity)}</td>
+                  <td className="px-6 py-4">
+                    {product.units.map((unit) => <div key={unit.productUnitId}>{unit.unit}: {unit.monthsOfData}</div>)}
+                  </td>
+                    <td className="px-6 py-4">
+                      {product.units.map((unit) => <div key={unit.productUnitId}>{unit.unit}: {formatNumber(unit.totalQuantity)}</div>)}
+                    </td>
                     <td className="px-6 py-4 space-x-2">
                       <Button
                         variant="primary"
@@ -523,15 +538,15 @@ export default function ForecastingPage() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        onClick={() => { setSelectedProduct(product); loadProductHistory(product.productId); }}
-                        disabled={product.monthsOfData === 0}
+                        onClick={() => { setSelectedProduct(product); loadProductHistory(product.productId, product.units[0]?.productUnitId); }}
+                        disabled={!product.units.length}
                       >
                         View History
                       </Button>
                       <Button
                         variant="ghost"
                         size="sm"
-                        onClick={() => { setSelectedProduct(product); loadProductForecasts(product.productId); }}
+                        onClick={() => { setSelectedProduct(product); loadProductForecasts(product.productId, product.units[0]?.productUnitId); }}
                       >
                         Compare Models
                       </Button>
@@ -559,11 +574,12 @@ export default function ForecastingPage() {
               <thead className="bg-slate-50 text-sm text-slate-600">
                 <tr>
                   <th className="px-6 py-4">Product</th>
+                  <th className="px-6 py-4">Unit</th>
                   <th className="px-6 py-4">Period</th>
                   <th className="px-6 py-4">Model</th>
-                  <th className="px-6 py-4">Predicted Value</th>
-                  <th className="px-6 py-4">MAE</th>
-                  <th className="px-6 py-4">RMSE</th>
+                  <th className="px-6 py-4">Estimated demand</th>
+                  <th className="px-6 py-4"><abbr title="Mean Absolute Error: average absolute difference between predictions and observed quantities">MAE</abbr></th>
+                  <th className="px-6 py-4"><abbr title="Root Mean Squared Error: prediction error measure that gives larger errors more weight">RMSE</abbr></th>
                   <th className="px-6 py-4">Status</th>
                   <th className="px-6 py-4">Date</th>
                   <th className="px-6 py-4">Actions</th>
@@ -573,18 +589,19 @@ export default function ForecastingPage() {
                 {filteredForecasts.map((f) => (
                   <tr key={f.forecastId}>
                     <td className="px-6 py-4 font-medium">{f.productName}</td>
+                    <td className="px-6 py-4">{f.unit || "—"}</td>
                     <td className="px-6 py-4">{f.forecastPeriod}</td>
                     <td className="px-6 py-4">{f.modelName}</td>
                     <td className="px-6 py-4">{formatNumber(f.predictedValue)}</td>
-                    <td className="px-6 py-4">{f.mae ? formatNumber(f.mae) : "\u2014"}</td>
-                    <td className="px-6 py-4">{f.rmse ? formatNumber(f.rmse) : "\u2014"}</td>
+                    <td className="px-6 py-4">{formatMetric(f.mae)}</td>
+                    <td className="px-6 py-4">{formatMetric(f.rmse)}</td>
                     <td className="px-6 py-4"><StatusBadge status={f.forecastStatus} /></td>
                     <td className="px-6 py-4">{formatDate(f.forecastDate)}</td>
                     <td className="px-6 py-4">
                       <Button
                         variant="ghost"
                         size="sm"
-                        onClick={() => { setSelectedProduct({ productId: f.productId, productName: f.productName }); loadProductForecasts(f.productId); }}
+                        onClick={() => { setSelectedProduct({ productId: f.productId, productName: f.productName, units: [{ productUnitId: f.productUnitId, unit: f.unit }] }); loadProductForecasts(f.productId, f.productUnitId); }}
                       >
                         Compare
                       </Button>

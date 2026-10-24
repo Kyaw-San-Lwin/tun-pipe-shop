@@ -16,6 +16,7 @@ export default function ConfirmationDialog({
     <Modal
       isOpen={isOpen}
       onClose={onClose}
+      closeDisabled={loading}
       title={title}
       size="sm"
       actions={

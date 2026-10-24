@@ -8,10 +8,11 @@ const blankUnit = {
   unitType: "",
   conversionType: "Fixed",
   conversionFactor: "1",
+  inventoryUnitsPerUnit: "",
   isPurchaseUnit: false,
   isSalesUnit: true,
-  totalReorderLevel: 0,
-  mainShopReorderLevel: 0,
+  totalReorderLevel: "",
+  mainShopReorderLevel: "",
   status: "Active",
 };
 const blankPricing = {
@@ -24,15 +25,22 @@ const blankPricing = {
 const pricingMethods = ["Fixed", "WholesaleFixed", "Markup"];
 
 function UnitModal({ unit, onClose, onSave }) {
+  const [submitError, setSubmitError] = useState("");
   const [form, setForm] = useState(
     unit
       ? { ...unit, isPurchaseUnit: Boolean(unit.isPurchaseUnit), isSalesUnit: Boolean(unit.isSalesUnit) }
       : blankUnit,
   );
 
-  function submit(event) {
+  async function submit(event) {
     event.preventDefault();
-    onSave({ ...form, conversionFactor: form.conversionType === "Fixed" ? Number(form.conversionFactor) : null });
+    setSubmitError("");
+    try {
+      await onSave({ ...form, conversionFactor: form.conversionType === "Fixed" ? Number(form.conversionFactor) : null,
+        inventoryUnitsPerUnit: form.inventoryUnitsPerUnit === "" ? null : Number(form.inventoryUnitsPerUnit) });
+    } catch (error) {
+      setSubmitError(error.message);
+    }
   }
 
   return (
@@ -49,6 +57,7 @@ function UnitModal({ unit, onClose, onSave }) {
       }
     >
       <form id="unit-form" onSubmit={submit} className="space-y-4">
+        {submitError && <Alert type="error">{submitError}</Alert>}
         <div className="grid gap-4 sm:grid-cols-2">
           <Input
             label="Unit name"
@@ -102,20 +111,20 @@ function UnitModal({ unit, onClose, onSave }) {
             <label className="text-sm font-medium text-slate-700 cursor-pointer">Sales unit</label>
           </div>
           <Input
-            label="Total reorder level"
+            label="Total reorder level (optional)"
             type="number"
             min="0"
             value={form.totalReorderLevel}
-            onChange={(event) => setForm({ ...form, totalReorderLevel: Number(event.target.value) || 0 })}
+            onChange={(event) => setForm({ ...form, totalReorderLevel: event.target.value })}
             placeholder="0"
             containerClassName="mb-0"
           />
           <Input
-            label="Main shop reorder level"
+            label="Main shop reorder level (optional)"
             type="number"
             min="0"
             value={form.mainShopReorderLevel}
-            onChange={(event) => setForm({ ...form, mainShopReorderLevel: Number(event.target.value) || 0 })}
+            onChange={(event) => setForm({ ...form, mainShopReorderLevel: event.target.value })}
             placeholder="0"
             containerClassName="mb-0"
           />
@@ -126,10 +135,12 @@ function UnitModal({ unit, onClose, onSave }) {
 }
 
 function PricingModal({ pricing, units, onClose, onSave }) {
+  const [submitError, setSubmitError] = useState("");
   const [form, setForm] = useState(pricing ? { ...pricing } : blankPricing);
 
-  function submit(event) {
+  async function submit(event) {
     event.preventDefault();
+    setSubmitError("");
     const payload = {
       productUnitId: form.productUnitId,
       pricingMethod: form.pricingMethod,
@@ -142,7 +153,11 @@ function PricingModal({ pricing, units, onClose, onSave }) {
       payload.fixedPrice = null;
       payload.markupValue = Number(form.markupValue);
     }
-    onSave(payload);
+    try {
+      await onSave(payload);
+    } catch (error) {
+      setSubmitError(error.message);
+    }
   }
 
   const showPriceField = form.pricingMethod === "Fixed" || form.pricingMethod === "WholesaleFixed";
@@ -163,6 +178,7 @@ function PricingModal({ pricing, units, onClose, onSave }) {
       }
     >
       <form id="pricing-form" onSubmit={submit} className="space-y-4">
+        {submitError && <Alert type="error">{submitError}</Alert>}
         <Select
           label="Sales unit"
           value={form.productUnitId}
@@ -202,6 +218,19 @@ function PricingModal({ pricing, units, onClose, onSave }) {
             containerClassName="mb-0"
           />
         )}
+        <Input
+          label="Inventory units per 1 of this unit"
+          type="number"
+          min="0.000001"
+          step="0.000001"
+          value={form.inventoryUnitsPerUnit ?? ""}
+          onChange={(event) => setForm({ ...form, inventoryUnitsPerUnit: event.target.value })}
+          placeholder="Leave blank until verified"
+          containerClassName="mb-0"
+        />
+        <p className="text-xs text-slate-500 sm:col-span-2">
+          Enter how many inventory units one of this purchase or sales unit represents. Example: if inventory is Pieces and one Box contains 120 Pieces, enter 120 for Box. The selected inventory unit is always 1.
+        </p>
         <Select
           label="Status"
           value={form.status}
@@ -227,6 +256,8 @@ export default function ProductDetailsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [inventoryTrackingStatus, setInventoryTrackingStatus] = useState("Unconfigured");
+  const [inventoryUnitId, setInventoryUnitId] = useState("");
   const [confirmConfig, setConfirmConfig] = useState({ title: "", message: "", destructive: false, onConfirm: null });
 
   useEffect(() => {
@@ -248,6 +279,8 @@ export default function ProductDetailsPage() {
       .then(([productData, unitData, inventoryData, pricingData]) => {
         if (!active) return;
         setProduct(productData.product);
+        setInventoryTrackingStatus(productData.product.inventoryTrackingStatus || "Unconfigured");
+        setInventoryUnitId(productData.product.inventoryUnitId ? String(productData.product.inventoryUnitId) : "");
         setUnits((unitData.units || []).filter((unit) => Number(unit.productId) === Number(id)));
         setInventory((inventoryData.inventory || []).filter((item) => Number(item.productId) === Number(id)));
         setPricingRules((pricingData.pricingRules || []).filter((rule) => Number(rule.productId) === Number(id)));
@@ -266,11 +299,14 @@ export default function ProductDetailsPage() {
         apiRequest(`/products/${id}/pricing`),
       ]);
       setProduct(productData.product);
+      setInventoryTrackingStatus(productData.product.inventoryTrackingStatus || "Unconfigured");
+      setInventoryUnitId(productData.product.inventoryUnitId ? String(productData.product.inventoryUnitId) : "");
       setUnits((unitData.units || []).filter((unit) => Number(unit.productId) === Number(id)));
       setInventory((inventoryData.inventory || []).filter((item) => Number(item.productId) === Number(id)));
       setPricingRules((pricingData.pricingRules || []).filter((rule) => Number(rule.productId) === Number(id)));
     } catch (requestError) {
       setError(requestError.message);
+      throw requestError;
     }
   }
 
@@ -279,6 +315,24 @@ export default function ProductDetailsPage() {
       await apiRequest(selected ? `/products/units/${selected.productUnitId}` : `/products/${id}/units`, { method: selected ? "PUT" : "POST", body: JSON.stringify(form) });
       setOpen(false);
       setSelected(null);
+      await refresh();
+    } catch (requestError) {
+      setError(requestError.message);
+      throw requestError;
+    }
+  }
+
+  async function saveInventoryPolicy(event) {
+    event.preventDefault();
+    setError("");
+    try {
+      await apiRequest(`/products/${id}/inventory-policy`, {
+        method: "PUT",
+        body: JSON.stringify({
+          inventoryTrackingStatus: inventoryTrackingStatus === "Untracked" ? "Untracked" : "Tracked",
+          inventoryUnitId: inventoryUnitId || null,
+        }),
+      });
       await refresh();
     } catch (requestError) {
       setError(requestError.message);
@@ -296,6 +350,7 @@ export default function ProductDetailsPage() {
       await refresh();
     } catch (requestError) {
       setError(requestError.message);
+      throw requestError;
     }
   }
 
@@ -316,6 +371,23 @@ export default function ProductDetailsPage() {
     setConfirmOpen(true);
   }
 
+  function removeUnit(unit) {
+    setConfirmConfig({
+      title: `Delete ${unit.unitName}?`,
+      message: "A unit used by stock or transaction records cannot be deleted. Deactivate it instead to preserve its history.",
+      destructive: true,
+      onConfirm: async () => {
+        try {
+          await apiRequest(`/products/units/${unit.productUnitId}`, { method: "DELETE" });
+          await refresh();
+        } catch (requestError) {
+          setError(requestError.message);
+        }
+      },
+    });
+    setConfirmOpen(true);
+  }
+
   async function togglePricing(rule) {
     const status = rule.status === "Active" ? "Inactive" : "Active";
     setConfirmConfig({
@@ -324,6 +396,23 @@ export default function ProductDetailsPage() {
       onConfirm: async () => {
         try {
           await apiRequest(`/pricing-rules/${rule.pricingRuleId}/status`, { method: "PATCH", body: JSON.stringify({ status }) });
+          await refresh();
+        } catch (requestError) {
+          setError(requestError.message);
+        }
+      },
+    });
+    setConfirmOpen(true);
+  }
+
+  function removePricing(rule) {
+    setConfirmConfig({
+      title: `Delete the ${pricingLabel(rule)} price for ${rule.salesUnit}?`,
+      message: "This permanently removes the pricing rule. Completed sales keep their recorded prices.",
+      destructive: true,
+      onConfirm: async () => {
+        try {
+          await apiRequest(`/pricing-rules/${rule.pricingRuleId}`, { method: "DELETE" });
           await refresh();
         } catch (requestError) {
           setError(requestError.message);
@@ -370,6 +459,36 @@ export default function ProductDetailsPage() {
           </PageHeader>
           <p className="mt-2 text-sm text-slate-500">Category: {product.categoryName} · <StatusBadge status={product.status} /></p>
 
+          <article className="mt-6 rounded-xl bg-white p-5 shadow">
+            <h3 className="text-lg font-semibold text-slate-800">Inventory settings</h3>
+            <p className="mt-1 text-sm text-slate-600">Choose one authoritative stock unit. Sales and purchase units stay separate; each needs a verified conversion before it can affect stock.</p>
+            {product.inventoryTrackingStatus === "Unconfigured" && (
+              <Alert type="warning" className="mt-4">Legacy inventory units are still shown from their actual records. Configure tracking only after checking the current balances.</Alert>
+            )}
+            <form onSubmit={saveInventoryPolicy} className="mt-4 grid gap-4 sm:grid-cols-[minmax(200px,1fr)_minmax(200px,1fr)_auto] sm:items-end">
+              <Select
+                label="Inventory tracking"
+                value={inventoryTrackingStatus === "Untracked" ? "Untracked" : "Tracked"}
+                onChange={(event) => setInventoryTrackingStatus(event.target.value)}
+                options={[{ value: "Tracked", label: "Track stock" }, { value: "Untracked", label: "Do not track stock" }]}
+                containerClassName="mb-0"
+              />
+              {inventoryTrackingStatus !== "Untracked" && (
+                <Select
+                  label="Inventory unit"
+                  value={inventoryUnitId}
+                  onChange={(event) => setInventoryUnitId(event.target.value)}
+                  options={units.filter((unit) => unit.status === "Active").map((unit) => ({ value: unit.productUnitId, label: unit.unitName }))}
+                  placeholder="Select inventory unit"
+                  required
+                  containerClassName="mb-0"
+                />
+              )}
+              <Button type="submit" variant="primary">Save inventory settings</Button>
+            </form>
+            {product.inventoryTrackingStatus === "Untracked" && <p className="mt-3 text-sm text-slate-600">Stock quantities are not maintained for this product. Historical movements remain available.</p>}
+          </article>
+
           <article className="mt-8 rounded-xl bg-white p-6 shadow">
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-semibold text-slate-800">Product units</h3>
@@ -400,8 +519,11 @@ export default function ProductDetailsPage() {
                       <td className="px-6 py-4">{unit.isPurchaseUnit ? "Purchase " : ""}{unit.isSalesUnit ? "Sales" : ""}</td>
                       <td className="px-6 py-4"><StatusBadge status={unit.status} /></td>
                        <td className="px-6 py-4">
-                         <Button variant="ghost" size="sm" className="mr-2" onClick={() => { setSelected(unit); setOpen(true); }}>Edit</Button>
-                         <Button variant="destructive" size="sm" onClick={() => toggle(unit)}>{unit.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                         <div className="flex flex-wrap items-center gap-2">
+                           <Button variant="outline" size="sm" onClick={() => { setSelected(unit); setOpen(true); }}>Edit</Button>
+                           <Button variant={unit.status === "Active" ? "warning" : "success"} size="sm" onClick={() => toggle(unit)}>{unit.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                           <Button variant="destructive" size="sm" onClick={() => removeUnit(unit)}>Delete</Button>
+                         </div>
                        </td>
                     </tr>
                   ))}
@@ -443,8 +565,11 @@ export default function ProductDetailsPage() {
                       <td className="px-6 py-4">{rule.markupValue ? `${Number(rule.markupValue).toLocaleString("en-MM")}%` : "—"}</td>
                       <td className="px-6 py-4"><StatusBadge status={rule.status} /></td>
                        <td className="px-6 py-4">
-                         <Button variant="ghost" size="sm" className="mr-2" onClick={() => { setSelectedPricing(rule); setPricingOpen(true); }}>Edit</Button>
-                         <Button variant="destructive" size="sm" onClick={() => togglePricing(rule)}>{rule.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                         <div className="flex flex-wrap items-center gap-2">
+                           <Button variant="outline" size="sm" onClick={() => { setSelectedPricing(rule); setPricingOpen(true); }}>Edit</Button>
+                           <Button variant={rule.status === "Active" ? "warning" : "success"} size="sm" onClick={() => togglePricing(rule)}>{rule.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                           <Button variant="destructive" size="sm" onClick={() => removePricing(rule)}>Delete</Button>
+                         </div>
                        </td>
                     </tr>
                   ))}

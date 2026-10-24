@@ -5,8 +5,8 @@ export default function Header({ user, onToggleSidebar, sidebarCollapsed, pageTi
   const displayRole = user?.role || "Staff";
 
   return (
-    <header className="flex h-16 items-center justify-between border-b border-slate-200 bg-white px-6">
-      <div className="flex items-center gap-4">
+    <header className="flex h-16 min-w-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 sm:px-6">
+      <div className="flex min-w-0 items-center gap-3 sm:gap-4">
         <button
           type="button"
           onClick={onToggleSidebar}
@@ -15,7 +15,7 @@ export default function Header({ user, onToggleSidebar, sidebarCollapsed, pageTi
         >
           <span aria-hidden="true" className="text-xl">≡</span>
         </button>
-        <div>
+        <div className="min-w-0">
           <Breadcrumbs />
           {pageTitle && (
             <h1 className="mt-1 text-xl font-bold text-slate-800">{pageTitle}</h1>
@@ -27,9 +27,9 @@ export default function Header({ user, onToggleSidebar, sidebarCollapsed, pageTi
         {pageDescription && (
           <span className="hidden sm:block text-sm text-slate-500">{pageDescription}</span>
         )}
-        <div className="flex items-center gap-2 border-l border-slate-200 pl-4">
-          <div className="text-right">
-            <p className="text-sm font-medium text-slate-700">{displayName}</p>
+        <div className="flex shrink-0 items-center gap-2 border-l border-slate-200 pl-3 sm:pl-4">
+          <div className="max-w-32 text-right sm:max-w-48">
+            <p className="truncate text-sm font-medium text-slate-700">{displayName}</p>
             <p className="text-xs text-slate-500">{displayRole}</p>
           </div>
           <span

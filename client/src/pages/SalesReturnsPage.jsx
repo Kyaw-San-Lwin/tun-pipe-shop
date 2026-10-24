@@ -5,8 +5,9 @@ import { checkoutIdempotencyKey, clearCheckoutIdempotencyKey } from "../utils/id
 
 function SalesReturnModal({ sale, onClose, onSave, products }) {
   const [items, setItems] = useState(sale ? sale.items.map((item) => ({
+    saleItemId: item.saleItemId,
     productId: item.productId,
-    quantity: item.quantity,
+    quantity: "",
     productUnitId: item.productUnitId,
     unitName: item.unit,
     unitPrice: item.unitPrice,
@@ -22,22 +23,23 @@ function SalesReturnModal({ sale, onClose, onSave, products }) {
 
   if (!sale) return null;
 
-  function updateItem(index, field, value) {
+  function updateSaleItem(index, saleItemId) {
     setItems((current) =>
       current.map((item, i) => {
         if (i !== index) return item;
-        const updated = { ...item, [field]: value };
-        if (field === "productId") {
-          updated.productUnitId = "";
-          updated.unitName = "";
-        }
-        return updated;
+        const soldLine = sale.items.find((line) => String(line.saleItemId) === saleItemId);
+        if (!soldLine) return item;
+        return {
+          ...item,
+          saleItemId: soldLine.saleItemId,
+          productId: soldLine.productId,
+          quantity: "",
+          productUnitId: soldLine.productUnitId,
+          unitName: soldLine.unit,
+          unitPrice: soldLine.unitPrice,
+        };
       }),
     );
-  }
-
-  function addItem() {
-    setItems((current) => [...current, { productId: "", quantity: "", productUnitId: "", unitName: "", unitPrice: "", reason: "" }]);
   }
 
   function removeItem(index) {
@@ -47,9 +49,9 @@ function SalesReturnModal({ sale, onClose, onSave, products }) {
 
   function submit(event) {
     event.preventDefault();
-    const incomplete = items.some((item) => !item.productId || !(Number(item.quantity) >= 0) || !item.productUnitId);
+    const incomplete = items.some((item) => !item.productId || !(Number(item.quantity) > 0) || !item.productUnitId);
     if (incomplete) {
-      setError("Complete every product line with a product, quantity, and unit.");
+      setError("Enter a return quantity greater than zero for each selected sale item, or remove lines you are not returning.");
       return;
     }
     if (!sale.saleId) {
@@ -110,7 +112,7 @@ function SalesReturnModal({ sale, onClose, onSave, products }) {
           <table className="w-full min-w-[700px] text-left">
             <thead className="bg-slate-50 text-sm text-slate-600">
               <tr>
-                <th className="px-4 py-3">Product</th>
+                <th className="px-4 py-3">Sale item</th>
                 <th className="px-4 py-3">Unit</th>
                 <th className="px-4 py-3">Quantity</th>
                 <th className="px-4 py-3">Unit price</th>
@@ -123,57 +125,43 @@ function SalesReturnModal({ sale, onClose, onSave, products }) {
                 <tr key={index}>
                   <td className="px-4 py-2">
                     <select
-                      value={item.productId}
-                      onChange={(event) => updateItem(index, "productId", event.target.value)}
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2"
+                      value={item.saleItemId}
+                      onChange={(event) => updateSaleItem(index, event.target.value)}
+                      className="select !mt-0 !h-9 min-w-48"
                       required
+                      aria-label={`Sale item ${index + 1}`}
                     >
-                      <option value="">Select product</option>
                       {sale.items
                         .filter((saleItem) => saleItem.productId)
                         .map((saleItem) => {
                           const product = products.find((p) => p.productId === saleItem.productId);
                           return (
-                            <option key={saleItem.saleItemId} value={saleItem.productId}>
-                              {product?.productName || `Product #${saleItem.productId}`}
+                            <option key={saleItem.saleItemId} value={saleItem.saleItemId}>
+                              {product?.productName || `Product #${saleItem.productId}`} · {saleItem.unit}
                             </option>
                           );
                         })}
                     </select>
                   </td>
                    <td className="px-4 py-2">
-                     <input
-                       type="text"
-                       value={item.unitName || ""}
-                       onChange={(event) => updateItem(index, "unitName", event.target.value)}
-                       className="w-24 rounded-lg border border-slate-300 px-3 py-2"
-                       required
-                     />
+                     <span>{item.unitName}</span>
                    </td>
                   <td className="px-4 py-2">
                     <input
                       type="number"
                       min="0.001"
                       step="0.001"
+                      max={sale.items.find((soldLine) => soldLine.saleItemId === item.saleItemId)?.quantity}
                       value={item.quantity}
-                      onChange={(event) => updateItem(index, "quantity", event.target.value)}
-                      className="w-24 rounded-lg border border-slate-300 px-3 py-2"
+                      onChange={(event) => setItems((current) => current.map((line, lineIndex) => lineIndex === index ? { ...line, quantity: event.target.value } : line))}
+                      className="input !mt-0 !h-9 w-24"
                       required
+                      aria-label={`Return quantity for ${products.find((product) => product.productId === item.productId)?.productName || `product ${item.productId}`} (${item.unitName})`}
                     />
                   </td>
-                  <td className="px-4 py-2">
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      value={item.unitPrice}
-                      onChange={(event) => updateItem(index, "unitPrice", event.target.value)}
-                      className="w-28 rounded-lg border border-slate-300 px-3 py-2"
-                      required
-                    />
-                  </td>
+                  <td className="px-4 py-2"><span>{Number(item.unitPrice).toLocaleString("en-MM")} MMK</span></td>
                   <td className="px-4 py-2 font-medium">
-                    {Number(item.quantity || 0).toLocaleString("en-MM")} MMK
+                    {(Number(item.quantity || 0) * Number(item.unitPrice || 0)).toLocaleString("en-MM")} MMK
                   </td>
                    <td className="px-4 py-2">
                      <Button
@@ -182,7 +170,7 @@ function SalesReturnModal({ sale, onClose, onSave, products }) {
                        size="sm"
                        onClick={() => removeItem(index)}
                        aria-label="Remove line"
-                       className="text-red-600"
+                       className="!h-9 !w-9 text-red-600"
                      >
                        ×
                      </Button>
@@ -193,13 +181,12 @@ function SalesReturnModal({ sale, onClose, onSave, products }) {
           </table>
         </div>
 
-        <Button type="button" variant="secondary" onClick={addItem} className="mt-2">
-          + Add product line
-        </Button>
-
         <div className="mt-6 flex items-center justify-between">
           <p className="text-xl font-bold text-slate-800">Total: {Number(totalAmount).toLocaleString("en-MM")} MMK</p>
         </div>
+        <Alert type="info" className="mt-4">
+          Return quantities are limited to the quantities sold and are checked against previous returns when saved. This records returned stock; it does not issue a refund or customer credit.
+        </Alert>
       </form>
     </Modal>
   );
@@ -227,8 +214,6 @@ function SaleSelectionList({ sales, onSelect, onCancel, loadingSales }) {
     >
       {loadingSales ? (
         <LoadingState text="Loading sales..." />
-      ) : filtered.length === 0 ? (
-        <EmptyState title="No matching sales found" description="Try a different search term." />
       ) : (
         <>
           <Input
@@ -237,32 +222,40 @@ function SaleSelectionList({ sales, onSelect, onCancel, loadingSales }) {
             placeholder="Search by sale #, customer, or user"
             containerClassName="mt-2 mb-0"
           />
-          <table className="mt-4 w-full text-left">
-            <thead className="bg-slate-50 text-sm text-slate-600">
-              <tr>
+          {filtered.length === 0 ? (
+            <EmptyState
+              title="No matching sales found"
+              description={search.trim() ? "Try a different sale number, customer, or user name." : "No completed sales are available for return."}
+              className="py-8"
+            />
+          ) : (
+            <table className="mt-4 w-full text-left">
+              <thead className="bg-slate-50 text-sm text-slate-600">
+                <tr>
                   <th className="px-4 py-2">Customer</th>
-                <th className="px-4 py-2">Date</th>
-                <th className="px-4 py-2">Total</th>
-                <th className="px-4 py-2">Type</th>
-                <th className="px-4 py-2"></th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 text-slate-700">
-              {filtered.map((sale) => (
-                <tr key={sale.saleId}>
-                  <td className="px-4 py-2">{sale.customerName || "Walk-in"}</td>
-                  <td className="px-4 py-2">{new Date(sale.saleDate).toLocaleDateString()}</td>
-                  <td className="px-4 py-2">{Number(sale.totalAmount).toLocaleString("en-MM")} MMK</td>
-                  <td className="px-4 py-2">{sale.saleType}</td>
-                  <td className="px-4 py-2">
-                    <Button variant="primary" size="sm" onClick={() => onSelect(sale.saleId)}>
-                      Select
-                    </Button>
-                  </td>
+                  <th className="px-4 py-2">Date</th>
+                  <th className="px-4 py-2">Total</th>
+                  <th className="px-4 py-2">Type</th>
+                  <th className="px-4 py-2"></th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-200 text-slate-700">
+                {filtered.map((sale) => (
+                  <tr key={sale.saleId}>
+                    <td className="px-4 py-2">{sale.customerName || "Walk-in"}</td>
+                    <td className="px-4 py-2">{new Date(sale.saleDate).toLocaleDateString()}</td>
+                    <td className="px-4 py-2">{Number(sale.totalAmount).toLocaleString("en-MM")} MMK</td>
+                    <td className="px-4 py-2">{sale.saleType}</td>
+                    <td className="px-4 py-2">
+                      <Button variant="primary" size="sm" onClick={() => onSelect(sale.saleId)}>
+                        Select
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </>
       )}
     </Modal>
@@ -375,7 +368,7 @@ export default function SalesReturnsPage() {
         <Button
           type="button"
           variant="primary"
-          onClick={() => setSelectedReturnId(null)}
+          onClick={() => setSelectedReturnId("")}
           disabled={sales.length === 0}
         >
           + New Return
@@ -385,9 +378,9 @@ export default function SalesReturnsPage() {
       {message && <Alert type="success" dismissible onDismiss={() => setMessage("")} className="mt-4">{message}</Alert>}
       {error && <Alert type="error" dismissible onDismiss={() => setError("")} className="mt-4">{error}</Alert>}
 
-      {!selectedReturnId ? (
+      {selectedReturnId === null ? (
         <>
-          <div className="mt-6 grid gap-3 rounded-xl bg-white p-4 shadow md:grid-cols-4">
+          <div className="mt-6 grid gap-3 rounded-xl bg-white p-4 shadow md:grid-cols-3">
             <Input
               value={search}
               onChange={(event) => setSearch(event.target.value)}
@@ -405,21 +398,7 @@ export default function SalesReturnsPage() {
               placeholder="All statuses"
               containerClassName="mb-0"
             />
-            <Button variant="secondary" size="sm" onClick={load} className="h-fit self-end">Refresh</Button>
-            <Button
-              type="button"
-              variant="secondary"
-              onClick={() => {
-                if (sales.length === 0) {
-                  setError("No completed sales available for returns.");
-                  return;
-                }
-                setSelectedReturnId("");
-              }}
-              className="h-fit self-end bg-amber-600 text-white hover:bg-amber-700"
-            >
-              Select Sale for Return
-            </Button>
+            <Button variant="secondary" size="sm" onClick={load} className="h-11 self-end">Refresh</Button>
           </div>
 
           <div className="mt-6 overflow-x-auto rounded-xl bg-white shadow">
@@ -449,14 +428,14 @@ export default function SalesReturnsPage() {
             )}
           </div>
         </>
-      ) : (
+      ) : selectedReturnId === "" ? (
         <SaleSelectionList
           sales={sales}
           onSelect={(saleId) => setSelectedReturnId(saleId)}
           onCancel={() => setSelectedReturnId(null)}
           loadingSales={sales.length === 0}
         />
-      )}
+      ) : null}
 
       {selectedReturnId && selectedReturnId !== "" && (
         <ReturnFormModal

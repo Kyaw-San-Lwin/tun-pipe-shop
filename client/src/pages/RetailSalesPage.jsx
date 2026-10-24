@@ -512,6 +512,11 @@ export default function RetailSalesPage() {
           description={`Reference: ${formatSaleReference(completedSale.saleId, completedSale.saleType)}`}
         >
           <div className="flex gap-2">
+            <Link to="/deliveries" state={{ selectSaleId: completedSale.saleId }}>
+              <Button variant="secondary" size="sm">
+                Arrange Delivery
+              </Button>
+            </Link>
             <Link to={getSaleDetailPath(completedSale)}>
               <Button variant="secondary" size="sm">
                 View Receipt
@@ -697,6 +702,7 @@ export default function RetailSalesPage() {
                 <label className="flex items-center gap-2 text-sm text-slate-600">
                   Rows
                   <select
+                    name="retailProductsPerPage"
                     value={productsPerPage}
                     onChange={(event) => {
                       setProductsPerPage(Number(event.target.value));
@@ -829,15 +835,16 @@ export default function RetailSalesPage() {
                               )
                             }
                             disabled={parseNumber(line.quantity) <= 0.1}
-                            aria-label="Decrease quantity"
+                            aria-label={`Decrease quantity for ${line.productName}`}
                             className="h-full w-7 shrink-0 text-slate-600 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
                           >
                             −
                           </button>
                           <input
                             type="text"
+                            name={`retailSaleQuantity${index}`}
                             inputMode="decimal"
-                            aria-label="Quantity"
+                            aria-label={`Quantity for ${line.productName}`}
                             value={line.quantity}
                             onChange={(event) => {
                               const cleaned = event.target.value.replace(
@@ -872,7 +879,7 @@ export default function RetailSalesPage() {
                                 String(parseNumber(line.quantity) + 1),
                               )
                             }
-                            aria-label="Increase quantity"
+                            aria-label={`Increase quantity for ${line.productName}`}
                             className="h-full w-7 shrink-0 text-slate-600 hover:bg-slate-100"
                           >
                             +
@@ -899,8 +906,7 @@ export default function RetailSalesPage() {
                           aria-label="Unit"
                           disabled={!line.productId || units.length === 0}
                           containerClassName="!mb-0 min-w-0"
-                          className="!mt-0 h-fit min-w-0 px-1.5 text-sm"
-                          size="sm"
+                          className="!mt-0 !h-9 min-w-0 px-1.5 text-sm"
                         />
                       </div>
                       <div className="min-w-0">
@@ -917,8 +923,7 @@ export default function RetailSalesPage() {
                           }
                           aria-label="Price per unit"
                           containerClassName="!mb-0 min-w-0"
-                          className="!mt-0 h-fit min-w-0 px-1.5 text-sm"
-                          size="sm"
+                          className="!mt-0 !h-9 min-w-0 px-1.5 text-sm"
                         />
                       </div>
                       <div className="min-w-0">
@@ -926,7 +931,7 @@ export default function RetailSalesPage() {
                           Total
                         </span>
                         <div
-                          className="flex h-8 items-center justify-end truncate text-sm font-semibold text-slate-800"
+                          className="flex h-9 items-center justify-end truncate text-sm font-semibold text-slate-800"
                           title={formatCurrency(lineTotal)}
                         >
                           {formatCurrency(lineTotal)}
@@ -961,10 +966,12 @@ export default function RetailSalesPage() {
             </div>
 
             <div className="rounded-lg border border-slate-200 bg-white p-3">
-              <label className="block text-sm font-medium text-slate-700">
+              <label htmlFor="retail-sale-notes" className="block text-sm font-medium text-slate-700">
                 Notes
               </label>
               <textarea
+                id="retail-sale-notes"
+                name="retailSaleNotes"
                 value={notes}
                 onChange={(event) => setNotes(event.target.value)}
                 className="input mt-1"

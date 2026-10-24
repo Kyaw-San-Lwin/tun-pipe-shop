@@ -24,6 +24,7 @@ const routeLabels = {
   "/forecasting": "Forecasting",
   "/reports": "Reports",
   "/users": "Users",
+  "/profile": "My Profile",
 };
 
 export default function Breadcrumbs() {
@@ -69,13 +70,13 @@ export default function Breadcrumbs() {
   });
 
   return (
-    <nav aria-label="Breadcrumb" className="flex items-center text-sm text-slate-500">
-      <ol className="flex items-center">
+    <nav aria-label="Breadcrumb" className="flex min-w-0 items-center overflow-hidden text-sm text-slate-500">
+      <ol className="flex min-w-0 items-center whitespace-nowrap">
         {breadcrumbs.map((crumb, index) => (
-          <li key={index} className="flex items-center">
+          <li key={index} className={`flex min-w-0 items-center ${crumb.current ? "max-w-[42vw]" : "max-w-[28vw]"}`}>
             {index > 0 && <span className="mx-2 text-slate-300">/</span>}
             {crumb.current ? (
-              <span className="font-medium text-slate-700">{crumb.label}</span>
+              <span className="truncate font-medium text-slate-700">{crumb.label}</span>
             ) : (
               <NavLink
                 to={crumb.path}

@@ -1,262 +1,577 @@
 import pool from "../config/db.js";
-import { addStock, deductStock } from "../services/stockService.js";
+import { addStock, deductStock, resolveInventoryQuantity } from "../services/stockService.js";
+import { claimPaymentRequest, storePaymentResponse } from "../utils/paymentRequest.js";
 
-const validStatuses = ["Pending", "Issued", "Returned", "Cancelled"];
+const validStatuses = ["Pending", "Issued", "Partially Returned", "Returned"];
+const validPaymentMethods = ["Cash", "Bank Transfer", "Cheque", "Other"];
+
+const legacyIssueColumns = {
+  material_issue: ["issueId", "customerId", "issueDate", "status", "balance", "createdBy"],
+  material_issue_item: ["issueItemId", "issueId", "productId", "productUnitId", "issuedQuantity", "returnedQuantity", "balanceQuantity"],
+};
+const currentIssueColumns = {
+  material_issue: ["issueId", "customerId", "issueDate", "status", "balance", "outstandingQuantity", "createdBy"],
+  material_issue_item: ["itemId", "issueId", "productId", "productUnitId", "warehouseId", "issuedQuantity", "returnedQuantity", "balanceQuantity", "unitPrice"],
+};
+
+export async function inspectMaterialIssueCompatibility(connection) {
+  const [rows] = await connection.execute(
+    `SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN
+        ('material_issue', 'material_issue_item', 'material_issue_transaction', 'material_issue_payment_allocation')`,
+  );
+  const columns = new Map();
+  for (const row of rows) {
+    if (!columns.has(row.TABLE_NAME)) columns.set(row.TABLE_NAME, new Set());
+    columns.get(row.TABLE_NAME).add(row.COLUMN_NAME);
+  }
+  const has = (profile) => Object.entries(profile).every(([table, required]) =>
+    required.every((column) => columns.get(table)?.has(column)));
+  const hasLedger = columns.has("material_issue_transaction") || columns.has("material_issue_payment_allocation");
+  if (has(currentIssueColumns) && hasLedger) return "current";
+  if (has(legacyIssueColumns)
+    && !columns.get("material_issue")?.has("outstandingQuantity")
+    && !columns.get("material_issue_item")?.has("itemId")
+    && !columns.get("material_issue_item")?.has("warehouseId")
+    && !columns.get("material_issue_item")?.has("unitPrice")
+    && !hasLedger) return "legacy-read-only";
+  return "unsupported";
+}
+
+async function requireCurrentIssueSchema(connection) {
+  const profile = await inspectMaterialIssueCompatibility(connection);
+  if (profile !== "current") {
+    throw Object.assign(new Error(profile === "legacy-read-only"
+      ? "This historical material issue uses the legacy schema and is read-only. Warehouse, price, and stock history are unavailable, so it cannot be changed safely."
+      : "Material issue schema is incomplete or unsupported. No changes were made."), { statusCode: 409 });
+  }
+}
 
 function positiveId(value) {
   return Number.isInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 }
 
+function quantityValue(value) {
+  const quantity = Number(value);
+  return Number.isSafeInteger(quantity) && quantity > 0 ? quantity : null;
+}
+
 export function validateMaterialIssue(data) {
   if (!positiveId(data.customerId)) return "A valid customer is required.";
-  if (data.status && !validStatuses.includes(data.status)) return "Status must be Pending, Issued, Returned, or Cancelled.";
+  if (data.status && data.status !== "Pending") return "New material issues must start as Pending.";
   if (!Array.isArray(data.items) || data.items.length === 0) return "At least one material item is required.";
   return null;
 }
 
 export function validateMaterialIssueItem(item) {
-  const productId = positiveId(item.productId);
-  if (!productId) return "A valid product is required.";
-  const issuedQuantity = Number(item.issuedQuantity);
-  if (!Number.isFinite(issuedQuantity) || issuedQuantity < 0) return "Issued quantity must be zero or greater.";
-  if (!Number.isInteger(issuedQuantity)) return "Issued quantity must be a whole number.";
+  if (!positiveId(item.productId)) return "A valid product is required.";
   if (!positiveId(item.productUnitId)) return "A unit is required.";
+  if (!positiveId(item.warehouseId)) return "A source warehouse is required for every issue line.";
+  if (!quantityValue(item.issuedQuantity)) return "Issued quantity must be a positive whole number.";
+  if (Number(item.returnedQuantity || 0) !== 0) return "Returns must be recorded after the issue is confirmed.";
   return null;
+}
+
+function requestPayload(req, extra = {}) {
+  return { ...req.body, ...extra };
+}
+
+async function resolveIssuePrice(connection, { customerId, customerType, productId, productUnitId, requestedPrice, role }) {
+  const [rows] = await connection.execute(
+    `SELECT pu.productUnitId, pu.productId, pu.isSalesUnit, pu.status AS unitStatus,
+            p.status AS productStatus, pr.pricingMethod, pr.fixedPrice,
+            pr.customerId AS ruleCustomerId
+       FROM product_unit pu
+       JOIN product p ON p.productId = pu.productId
+       LEFT JOIN pricing_rule pr ON pr.productUnitId = pu.productUnitId AND pr.status = 'Active'
+      WHERE pu.productUnitId = ? AND pu.productId = ?
+      ORDER BY pr.customerId IS NOT NULL, pr.pricingRuleId`,
+    [productUnitId, productId],
+  );
+  if (!rows.length || rows[0].unitStatus !== "Active" || rows[0].productStatus !== "Active" || !rows[0].isSalesUnit) {
+    throw Object.assign(new Error("The selected product and sales unit must be active and belong together."), { statusCode: 400 });
+  }
+  const method = customerType === "Wholesale" ? "WholesaleFixed" : "Fixed";
+  const rules = rows.filter((row) => row.pricingMethod);
+  const applicable = (name) => rules.find((row) => row.pricingMethod === name && Number(row.ruleCustomerId) === Number(customerId))
+    || rules.find((row) => row.pricingMethod === name && row.ruleCustomerId == null);
+  const rule = applicable(method) || applicable(method === "Fixed" ? "WholesaleFixed" : "Fixed");
+  const configuredPrice = rule ? Number(rule.fixedPrice) : null;
+  const suppliedPrice = Number(requestedPrice);
+  if (configuredPrice === null && (role !== "Owner" || !Number.isFinite(suppliedPrice) || suppliedPrice < 0)) {
+    throw Object.assign(new Error("No applicable price is configured for this customer and product unit."), { statusCode: 400 });
+  }
+  if (configuredPrice !== null && role !== "Owner" && Number.isFinite(suppliedPrice)
+      && Math.round(suppliedPrice * 100) !== Math.round(configuredPrice * 100)) {
+    throw Object.assign(new Error("Only an Owner may override the configured material price."), { statusCode: 403 });
+  }
+  return role === "Owner" && Number.isFinite(suppliedPrice) && suppliedPrice >= 0
+    ? suppliedPrice
+    : configuredPrice;
+}
+
+async function getIssue(connection, issueId, lock = false) {
+  const [rows] = await connection.execute(
+    `SELECT issueId, customerId, status FROM material_issue WHERE issueId = ?${lock ? " FOR UPDATE" : ""}`,
+    [issueId],
+  );
+  return rows[0];
+}
+
+async function recalculateIssue(connection, issueId, requestedStatus) {
+  const [[quantity]] = await connection.execute(
+    "SELECT COALESCE(SUM(balanceQuantity), 0) AS outstandingQuantity FROM material_issue_item WHERE issueId = ?",
+    [issueId],
+  );
+  const [[gross]] = await connection.execute(
+    `SELECT COALESCE(SUM(CASE WHEN mit.transactionType = 'Return' THEN -mit.quantity * mit.unitPrice ELSE mit.quantity * mit.unitPrice END), 0) AS grossAmount
+       FROM material_issue_transaction mit JOIN material_issue_item mii ON mii.itemId = mit.itemId
+      WHERE mii.issueId = ?`,
+    [issueId],
+  );
+  const [[paid]] = await connection.execute(
+    "SELECT COALESCE(SUM(amount), 0) AS amount FROM material_issue_payment_allocation WHERE issueId = ?",
+    [issueId],
+  );
+  let status = requestedStatus;
+  if (requestedStatus !== "Pending") {
+    if (Number(quantity.outstandingQuantity) === 0) status = "Returned";
+    else {
+      const [[returned]] = await connection.execute(
+        `SELECT COUNT(*) AS count FROM material_issue_transaction mit
+          JOIN material_issue_item mii ON mii.itemId = mit.itemId
+         WHERE mii.issueId = ? AND mit.transactionType = 'Return'`, [issueId],
+      );
+      status = Number(returned.count) > 0 ? "Partially Returned" : "Issued";
+    }
+  }
+  await connection.execute(
+    "UPDATE material_issue SET outstandingQuantity = ?, balance = ?, status = ? WHERE issueId = ?",
+    [Number(quantity.outstandingQuantity), Number(gross.grossAmount) - Number(paid.amount), status, issueId],
+  );
+  return status;
+}
+
+async function loadIssue(connection, issueId) {
+  const [issues] = await connection.execute(
+    `SELECT mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status,
+            mi.outstandingQuantity, mi.balance, u.username AS createdByName
+       FROM material_issue mi JOIN customer c ON c.customerId = mi.customerId
+       LEFT JOIN user u ON u.userId = mi.createdBy WHERE mi.issueId = ?`, [issueId],
+  );
+  if (!issues[0]) return null;
+  const [items] = await connection.execute(
+    `SELECT mii.itemId, mii.issueId, mii.productId, p.productName, mii.warehouseId,
+            w.warehouseName, mii.issuedQuantity, mii.returnedQuantity, mii.balanceQuantity,
+            mii.unitPrice, pu.unitName AS unit, mii.productUnitId
+       FROM material_issue_item mii JOIN product p ON p.productId = mii.productId
+       JOIN product_unit pu ON pu.productUnitId = mii.productUnitId
+       LEFT JOIN warehouse w ON w.warehouseId = mii.warehouseId
+      WHERE mii.issueId = ? ORDER BY mii.itemId`, [issueId],
+  );
+  const [payments] = await connection.execute(
+    `SELECT mipa.paymentId, mipa.amount, p.paymentDate, p.paymentMethod, p.referenceNo
+       FROM material_issue_payment_allocation mipa JOIN payment p ON p.paymentId = mipa.paymentId
+      WHERE mipa.issueId = ? ORDER BY p.paymentDate, mipa.paymentId`, [issueId],
+  );
+  return { ...issues[0], items, payments };
+}
+
+async function loadLegacyIssue(connection, issueId) {
+  const [issues] = await connection.execute(
+    `SELECT mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status,
+            (SELECT SUM(mii.balanceQuantity) FROM material_issue_item mii WHERE mii.issueId = mi.issueId) AS outstandingQuantity,
+            mi.balance, u.username AS createdByName
+       FROM material_issue mi JOIN customer c ON c.customerId = mi.customerId
+       LEFT JOIN user u ON u.userId = mi.createdBy WHERE mi.issueId = ?`, [issueId],
+  );
+  if (!issues[0]) return null;
+  const [rows] = await connection.execute(
+    `SELECT mii.issueItemId AS itemId, mii.issueItemId AS legacyLineId, mii.issueId,
+            mii.productId, p.productName, mii.productUnitId, pu.unitName AS unit,
+            mii.issuedQuantity, mii.returnedQuantity, mii.balanceQuantity
+       FROM material_issue_item mii JOIN product p ON p.productId = mii.productId
+       JOIN product_unit pu ON pu.productUnitId = mii.productUnitId
+      WHERE mii.issueId = ? ORDER BY mii.issueItemId`, [issueId],
+  );
+  const items = rows.map((item) => ({ ...item, warehouseId: null, warehouseName: null, unitPrice: null }));
+  return { ...issues[0], items, payments: null, dataCompleteness: "legacy-read-only" };
 }
 
 export async function listMaterialIssues(req, res, next) {
   try {
+    const profile = await inspectMaterialIssueCompatibility(pool);
+    if (profile === "unsupported") return res.status(503).json({ message: "Material issue schema is incomplete or unsupported." });
     const { status, search = "" } = req.query;
+    if (typeof search !== "string") return res.status(400).json({ message: "Search must be a string." });
+    if (status && !validStatuses.includes(status)) return res.status(400).json({ message: "Invalid status filter." });
     const conditions = [];
     const values = [];
-    if (status) {
-      if (!validStatuses.includes(status)) return res.status(400).json({ message: "Invalid status filter." });
-      conditions.push("mi.status = ?");
-      values.push(status);
-    }
-    if (search.trim()) {
-      conditions.push("(c.customerName LIKE ?)");
-      values.push(`%${search.trim()}%`);
-    }
+    if (status) { conditions.push("mi.status = ?"); values.push(status); }
+    if (search.trim()) { conditions.push("c.customerName LIKE ?"); values.push(`%${search.trim()}%`); }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-    const [issues] = await pool.execute(
-      `SELECT mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status,
-              mi.balance, u.username AS createdByName
-       FROM material_issue mi
-       JOIN customer c ON c.customerId = mi.customerId
-       JOIN user u ON u.userId = mi.createdBy
-       ${where}
-       ORDER BY mi.issueDate DESC, mi.issueId DESC`,
-      values,
-    );
+    if (profile === "legacy-read-only") {
+      const legacyConditions = [];
+      const legacyValues = [];
+      if (status) { legacyConditions.push("mi.status = ?"); legacyValues.push(status); }
+      if (search.trim()) { legacyConditions.push("c.customerName LIKE ?"); legacyValues.push(`%${search.trim()}%`); }
+      const legacyWhere = legacyConditions.length ? `WHERE ${legacyConditions.join(" AND ")}` : "";
+      const [issues] = await pool.execute(
+        `SELECT mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status,
+                (SELECT SUM(mii.balanceQuantity) FROM material_issue_item mii WHERE mii.issueId = mi.issueId) AS outstandingQuantity,
+                mi.balance, u.username AS createdByName, 'legacy-read-only' AS dataCompleteness
+           FROM material_issue mi JOIN customer c ON c.customerId = mi.customerId
+           LEFT JOIN user u ON u.userId = mi.createdBy ${legacyWhere}
+          ORDER BY mi.issueDate DESC, mi.issueId DESC`, legacyValues,
+      );
+      return res.json({ issues });
+    }
+    let issues;
+    try {
+      [issues] = await pool.execute(
+        `SELECT mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status,
+                mi.outstandingQuantity, mi.balance, u.username AS createdByName
+         FROM material_issue mi JOIN customer c ON c.customerId = mi.customerId
+         LEFT JOIN user u ON u.userId = mi.createdBy ${where}
+         ORDER BY mi.issueDate DESC, mi.issueId DESC`, values,
+      );
+    } catch (error) {
+      if (error.code !== "ER_BAD_FIELD_ERROR" || !String(error.message).includes("outstandingQuantity")) {
+        throw error;
+      }
+      // Before the ledger migration, quantity is stored on issue lines only.
+      [issues] = await pool.execute(
+        `SELECT mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status,
+                COALESCE(SUM(mii.balanceQuantity), 0) AS outstandingQuantity,
+                mi.balance, u.username AS createdByName
+         FROM material_issue mi
+         JOIN customer c ON c.customerId = mi.customerId
+         LEFT JOIN user u ON u.userId = mi.createdBy
+         LEFT JOIN material_issue_item mii ON mii.issueId = mi.issueId
+         ${where}
+         GROUP BY mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status, mi.balance, u.username
+         ORDER BY mi.issueDate DESC, mi.issueId DESC`, values,
+      );
+    }
     return res.json({ issues });
-  } catch (error) {
-    return next(error);
-  }
+  } catch (error) { return next(error); }
 }
 
 export async function getMaterialIssue(req, res, next) {
   try {
-    const [issues] = await pool.execute(
-      `SELECT mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status,
-              mi.balance, u.username AS createdByName
-       FROM material_issue mi
-       JOIN customer c ON c.customerId = mi.customerId
-       JOIN user u ON u.userId = mi.createdBy
-       WHERE mi.issueId = ?`,
-      [req.params.id],
-    );
-    if (!issues[0]) return res.status(404).json({ message: "Material issue not found." });
-    const [items] = await pool.execute(
-      `SELECT mii.issueItemId, mii.issueId, mii.productId, p.productName,
-              mii.issuedQuantity, mii.returnedQuantity, mii.balanceQuantity,
-              pu.unitName AS unit, mii.productUnitId
-       FROM material_issue_item mii
-       JOIN product p ON p.productId = mii.productId
-       JOIN product_unit pu ON pu.productUnitId = mii.productUnitId
-       WHERE mii.issueId = ?
-       ORDER BY mii.issueItemId`,
-      [req.params.id],
-    );
-    return res.json({ issue: { ...issues[0], items } });
-  } catch (error) {
-    return next(error);
-  }
+    const profile = await inspectMaterialIssueCompatibility(pool);
+    if (profile === "unsupported") return res.status(503).json({ message: "Material issue schema is incomplete or unsupported." });
+    const issue = profile === "legacy-read-only"
+      ? await loadLegacyIssue(pool, req.params.id)
+      : await loadIssue(pool, req.params.id);
+    if (!issue) return res.status(404).json({ message: "Material issue not found." });
+    return res.json({ issue });
+  } catch (error) { return next(error); }
 }
 
 export async function createMaterialIssue(req, res, next) {
   const connection = await pool.getConnection();
   try {
+    await requireCurrentIssueSchema(connection);
     const data = req.body;
     const message = validateMaterialIssue(data);
     if (message) return res.status(400).json({ message });
-
     for (const item of data.items) {
       const itemError = validateMaterialIssueItem(item);
       if (itemError) return res.status(400).json({ message: itemError });
     }
 
     await connection.beginTransaction();
-    const [customerCheck] = await connection.execute(
-      "SELECT customerId FROM customer WHERE customerId = ? AND status = 'Active'",
+    const key = req.get("Idempotency-Key");
+    const claim = await claimPaymentRequest(connection, {
+      userId: req.user.userId, scope: "material-issue-create", key, payload: requestPayload(req),
+    });
+    if (claim.error) return res.status(claim.error.status).json({ message: claim.error.message });
+    if (claim.replay) {
+      res.set("Idempotency-Replayed", "true");
+      return res.status(claim.status).json(claim.body);
+    }
+    const [[customer]] = await connection.execute(
+      "SELECT customerId, customerType FROM customer WHERE customerId = ? AND status = 'Active' FOR UPDATE",
       [data.customerId],
     );
-    if (!customerCheck[0]) {
-      await connection.rollback();
-      return res.status(400).json({ message: "The selected customer is not active." });
-    }
+    if (!customer) { await connection.rollback(); return res.status(400).json({ message: "The selected customer is not active." }); }
 
-    const issueDate = data.issueDate || new Date().toISOString().slice(0, 19).replace('T', ' ');
-    const [result] = await connection.execute(
-      `INSERT INTO material_issue (customerId, issueDate, status, balance, createdBy)
-       VALUES (?, ?, ?, ?, ?)`,
-      [data.customerId, issueDate, data.status || "Pending", 0, req.user.userId],
+    const issueDate = data.issueDate || new Date().toISOString().slice(0, 19).replace("T", " ");
+    const [created] = await connection.execute(
+      `INSERT INTO material_issue (customerId, issueDate, status, balance, outstandingQuantity, createdBy)
+       VALUES (?, ?, 'Pending', 0, 0, ?)`, [data.customerId, issueDate, req.user.userId],
     );
-    const issueId = result.insertId;
-
-    let totalBalance = 0;
+    const issueId = created.insertId;
     for (const item of data.items) {
       const productId = Number(item.productId);
       const productUnitId = Number(item.productUnitId);
-      const issuedQty = Number(item.issuedQuantity);
-      const returnedQty = Number(item.returnedQuantity) || 0;
-      const balanceQty = issuedQty - returnedQty;
-      totalBalance += balanceQty;
-
+      const stockSnapshot = await resolveInventoryQuantity(connection, {
+        productId, productUnitId, quantity: Number(item.issuedQuantity),
+      });
+      const price = await resolveIssuePrice(connection, {
+        customerId: data.customerId, customerType: customer.customerType,
+        productId: Number(item.productId), productUnitId: Number(item.productUnitId),
+        requestedPrice: item.unitPrice, role: req.user.role,
+      });
+      const [[warehouse]] = await connection.execute(
+        "SELECT warehouseId FROM warehouse WHERE warehouseId = ? AND status = 'Active' FOR UPDATE",
+        [item.warehouseId],
+      );
+      if (!warehouse) throw Object.assign(new Error("The selected source warehouse is not active."), { statusCode: 400 });
       await connection.execute(
         `INSERT INTO material_issue_item
-         (issueId, productId, productUnitId, issuedQuantity, returnedQuantity, balanceQuantity)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [issueId, productId, productUnitId, issuedQty, returnedQty, balanceQty],
+         (issueId, productId, productUnitId, inventoryUnitId, inventoryUnitsPerUnit,
+          inventoryTrackingStatus, inventoryQuantity, warehouseId, issuedQuantity, returnedQuantity, balanceQuantity, unitPrice)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+        [issueId, productId, productUnitId, stockSnapshot.inventoryUnitId,
+          stockSnapshot.inventoryUnitsPerUnit, stockSnapshot.trackingStatus, stockSnapshot.inventoryQuantity,
+          item.warehouseId, item.issuedQuantity, price],
       );
     }
-
-    await connection.execute(
-      "UPDATE material_issue SET balance = ? WHERE issueId = ?",
-      [totalBalance, issueId],
-    );
-
+    const body = { issue: await loadIssue(connection, issueId) };
+    await storePaymentResponse(connection, {
+      userId: req.user.userId, scope: "material-issue-create", key,
+      requestHash: claim.requestHash, status: 201, body,
+    });
     await connection.commit();
-    const [issue] = await pool.execute(
-      `SELECT mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status,
-              mi.balance, u.username AS createdByName
-       FROM material_issue mi
-       JOIN customer c ON c.customerId = mi.customerId
-       JOIN user u ON u.userId = mi.createdBy
-       WHERE mi.issueId = ?`,
-      [issueId],
-    );
-    return res.status(201).json({ issue: issue[0] });
+    return res.status(201).json(body);
   } catch (error) {
     await connection.rollback();
     return next(error);
-  } finally {
-    connection.release();
-  }
+  } finally { connection.release(); }
 }
 
 export async function updateMaterialIssueStatus(req, res, next) {
   const connection = await pool.getConnection();
   try {
-    const { status } = req.body;
-    if (!validStatuses.includes(status)) {
-      await connection.release();
-      return res.status(400).json({ message: "Status must be Pending, Issued, Returned, or Cancelled." });
-    }
-
-    const [issues] = await connection.execute(
-      "SELECT issueId, status FROM material_issue WHERE issueId = ? FOR UPDATE",
-      [req.params.id],
-    );
-    if (!issues[0]) {
-      return res.status(404).json({ message: "Material issue not found." });
-    }
-
-    const currentStatus = issues[0].status;
-    if (currentStatus === status) {
-      return res.status(400).json({ message: `Issue is already ${status}.` });
-    }
-
-    const [items] = await connection.execute(
-      `SELECT issueItemId, productId, productUnitId, issuedQuantity, returnedQuantity
-       FROM material_issue_item
-       WHERE issueId = ?`,
-      [req.params.id],
-    );
-
+    await requireCurrentIssueSchema(connection);
+    if (req.body.status !== "Issued") return res.status(400).json({ message: "Only Pending issues can be confirmed as Issued. Use the return endpoint to close an issue." });
     await connection.beginTransaction();
-
-    if (status === "Issued" && currentStatus === "Pending") {
-      for (const item of items) {
-        const netQty = Number(item.issuedQuantity) - Number(item.returnedQuantity);
-        if (netQty > 0) {
-          await deductStock(connection, {
-            productId: item.productId,
-            productUnitId: item.productUnitId,
-            quantity: netQty,
-            movementType: "Adjustment",
-            reason: `Material Issue #${req.params.id}`,
-            createdBy: req.user.userId,
-          });
-        }
-      }
-    } else if (
-      status === "Returned" &&
-      (currentStatus === "Issued" || currentStatus === "Partially Returned")
-    ) {
-      for (const item of items) {
-        const netQty = Number(item.issuedQuantity) - Number(item.returnedQuantity);
-        if (netQty > 0) {
-          await addStock(connection, {
-            productId: item.productId,
-            productUnitId: item.productUnitId,
-            warehouseId: item.warehouseId || 1,
-            quantity: netQty,
-            movementType: "Return",
-            reason: `Return from material issue #${req.params.id}`,
-            createdBy: req.user.userId,
-          });
-        }
-      }
-    } else if (status === "Cancelled" && currentStatus === "Issued") {
-      for (const item of items) {
-        const netQty = Number(item.issuedQuantity) - Number(item.returnedQuantity);
-        if (netQty > 0) {
-          await addStock(connection, {
-            productId: item.productId,
-            productUnitId: item.productUnitId,
-            warehouseId: item.warehouseId || 1,
-            quantity: netQty,
-            movementType: "Correction",
-            reason: `Restoration from cancelled material issue #${req.params.id}`,
-            createdBy: req.user.userId,
-          });
-        }
-      }
-    }
-
-    await connection.execute(
-      "UPDATE material_issue SET status = ? WHERE issueId = ?",
-      [status, req.params.id],
-    );
-    await connection.commit();
-
-    const [updatedIssue] = await pool.execute(
-      `SELECT mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status, mi.balance,
-              u.username AS createdByName
-       FROM material_issue mi
-       JOIN customer c ON c.customerId = mi.customerId
-       JOIN user u ON u.userId = mi.createdBy
-       WHERE mi.issueId = ?`,
+    const issue = await getIssue(connection, req.params.id, true);
+    if (!issue) { await connection.rollback(); return res.status(404).json({ message: "Material issue not found." }); }
+    if (issue.status !== "Pending") { await connection.rollback(); return res.status(409).json({ message: `Cannot issue a material issue in ${issue.status} status.` }); }
+    const [items] = await connection.execute(
+      "SELECT itemId, productId, productUnitId, inventoryUnitId, inventoryUnitsPerUnit, inventoryTrackingStatus, inventoryQuantity, warehouseId, issuedQuantity, unitPrice FROM material_issue_item WHERE issueId = ? ORDER BY itemId FOR UPDATE",
       [req.params.id],
     );
-    return res.json({ issue: updatedIssue[0] });
+    for (const item of items) {
+      if (!item.warehouseId) throw Object.assign(new Error("This legacy issue has no warehouse attribution and cannot be safely issued."), { statusCode: 409 });
+      const [[warehouse]] = await connection.execute(
+        "SELECT warehouseId FROM warehouse WHERE warehouseId = ? AND status = 'Active' FOR UPDATE", [item.warehouseId],
+      );
+      if (!warehouse) throw Object.assign(new Error("The source warehouse is no longer active."), { statusCode: 409 });
+      await deductStock(connection, {
+        productId: item.productId, productUnitId: item.productUnitId, targetWarehouseId: item.warehouseId,
+        quantity: item.issuedQuantity, movementType: "Adjustment", reason: `Material Issue #${req.params.id}`,
+        createdBy: req.user.userId,
+        inventoryUnitId: item.inventoryUnitId,
+        inventoryUnitsPerUnit: item.inventoryUnitsPerUnit,
+        inventoryTrackingStatus: item.inventoryTrackingStatus,
+        inventoryQuantity: item.inventoryQuantity,
+      });
+      await connection.execute(
+        `INSERT INTO material_issue_transaction
+         (itemId, inventoryUnitId, inventoryUnitsPerUnit, inventoryTrackingStatus, inventoryQuantity,
+          warehouseId, transactionType, quantity, unitPrice, createdBy)
+         VALUES (?, ?, ?, ?, ?, ?, 'Issue', ?, ?, ?)`,
+        [item.itemId, item.inventoryUnitId, item.inventoryUnitsPerUnit, item.inventoryTrackingStatus,
+          item.inventoryQuantity, item.warehouseId, item.issuedQuantity, item.unitPrice, req.user.userId],
+      );
+      await connection.execute("UPDATE material_issue_item SET balanceQuantity = issuedQuantity WHERE itemId = ?", [item.itemId]);
+    }
+    await recalculateIssue(connection, req.params.id, "Issued");
+    const body = { issue: await loadIssue(connection, req.params.id) };
+    await connection.commit();
+    return res.json(body);
   } catch (error) {
     await connection.rollback();
     return next(error);
-  } finally {
-    connection.release();
-  }
+  } finally { connection.release(); }
+}
+
+async function changeIssueQuantity(req, res, next, transactionType) {
+  const connection = await pool.getConnection();
+  try {
+    await requireCurrentIssueSchema(connection);
+    const quantity = quantityValue(req.body.quantity);
+    const warehouseId = positiveId(req.body.warehouseId);
+    if (!quantity || !warehouseId) return res.status(400).json({ message: "A positive whole quantity and warehouse are required." });
+    await connection.beginTransaction();
+    const issue = await getIssue(connection, req.params.id, true);
+    if (!issue) { await connection.rollback(); return res.status(404).json({ message: "Material issue not found." }); }
+    if (!["Issued", "Partially Returned"].includes(issue.status)) {
+      await connection.rollback();
+      return res.status(409).json({ message: `Cannot record ${transactionType.toLowerCase()} for an issue in ${issue.status} status.` });
+    }
+    const claim = await claimPaymentRequest(connection, {
+      userId: req.user.userId, scope: `material-issue-${transactionType.toLowerCase()}:${req.params.id}:${req.params.itemId}`,
+      key: req.get("Idempotency-Key"), payload: requestPayload(req, { issueId: Number(req.params.id), itemId: Number(req.params.itemId) }),
+    });
+    if (claim.error) return res.status(claim.error.status).json({ message: claim.error.message });
+    if (claim.replay) {
+      res.set("Idempotency-Replayed", "true");
+      return res.status(claim.status).json(claim.body);
+    }
+    const [[item]] = await connection.execute(
+      `SELECT itemId, issueId, productId, productUnitId, inventoryUnitId, inventoryUnitsPerUnit,
+              inventoryTrackingStatus, inventoryQuantity, issuedQuantity, returnedQuantity, balanceQuantity
+         FROM material_issue_item WHERE itemId = ? AND issueId = ? FOR UPDATE`, [req.params.itemId, req.params.id],
+    );
+    if (!item) { await connection.rollback(); return res.status(404).json({ message: "Material issue line not found." }); }
+    const [[customer]] = await connection.execute("SELECT customerType FROM customer WHERE customerId = ?", [issue.customerId]);
+    const [[origin]] = await connection.execute(
+      "SELECT transactionId FROM material_issue_transaction WHERE itemId = ? AND transactionType = 'Issue' LIMIT 1",
+      [item.itemId],
+    );
+    if (!origin) {
+      await connection.rollback();
+      return res.status(409).json({ message: "This legacy issue has no stock ledger and cannot be safely adjusted. Reconcile its warehouse and stock history first." });
+    }
+
+    if (transactionType === "Collection") {
+      const price = await resolveIssuePrice(connection, {
+        customerId: issue.customerId, customerType: customer.customerType, productId: item.productId,
+        productUnitId: item.productUnitId, requestedPrice: req.body.unitPrice, role: req.user.role,
+      });
+      await deductStock(connection, {
+        productId: item.productId, productUnitId: item.productUnitId, targetWarehouseId: warehouseId,
+        quantity, movementType: "Adjustment", reason: `Additional collection for material issue #${issue.issueId}`,
+        createdBy: req.user.userId,
+        inventoryUnitId: item.inventoryUnitId,
+        inventoryUnitsPerUnit: item.inventoryUnitsPerUnit,
+        inventoryTrackingStatus: item.inventoryTrackingStatus,
+        inventoryQuantity: Math.round(quantity * Number(item.inventoryUnitsPerUnit || 1) * 1000) / 1000,
+      });
+      await connection.execute(
+        "UPDATE material_issue_item SET issuedQuantity = issuedQuantity + ?, balanceQuantity = balanceQuantity + ? WHERE itemId = ?",
+        [quantity, quantity, item.itemId],
+      );
+      await connection.execute(
+        `INSERT INTO material_issue_transaction
+         (itemId, inventoryUnitId, inventoryUnitsPerUnit, inventoryTrackingStatus, inventoryQuantity,
+          warehouseId, transactionType, quantity, unitPrice, createdBy)
+         VALUES (?, ?, ?, ?, ?, ?, 'Collection', ?, ?, ?)`,
+        [item.itemId, item.inventoryUnitId, item.inventoryUnitsPerUnit, item.inventoryTrackingStatus,
+          Math.round(quantity * Number(item.inventoryUnitsPerUnit || 1) * 1000) / 1000,
+          warehouseId, quantity, price, req.user.userId],
+      );
+    } else {
+      if (quantity > Number(item.balanceQuantity)) { await connection.rollback(); return res.status(400).json({ message: "Return quantity exceeds the outstanding quantity." }); }
+      const [lots] = await connection.execute(
+        `SELECT original.transactionId, original.quantity, original.unitPrice,
+                original.inventoryUnitId, original.inventoryUnitsPerUnit,
+                original.inventoryTrackingStatus, original.inventoryQuantity,
+                COALESCE(SUM(returned.quantity), 0) AS returnedQuantity
+           FROM material_issue_transaction original
+           LEFT JOIN material_issue_transaction returned ON returned.sourceTransactionId = original.transactionId
+          WHERE original.itemId = ? AND original.transactionType IN ('Issue', 'Collection')
+          GROUP BY original.transactionId, original.quantity, original.unitPrice,
+                   original.inventoryUnitId, original.inventoryUnitsPerUnit,
+                   original.inventoryTrackingStatus, original.inventoryQuantity
+          ORDER BY original.transactionId FOR UPDATE`, [item.itemId],
+      );
+      let remaining = quantity;
+      for (const lot of lots) {
+        if (remaining <= 0) break;
+        const lotAvailable = Number(lot.quantity) - Number(lot.returnedQuantity);
+        const returnQty = Math.min(remaining, lotAvailable);
+        if (returnQty <= 0) continue;
+        await addStock(connection, {
+          productId: item.productId, productUnitId: item.productUnitId, warehouseId,
+          quantity: returnQty, movementType: "Return", reason: `Return to warehouse ${warehouseId} for material issue #${issue.issueId}`,
+          createdBy: req.user.userId,
+          inventoryUnitId: lot.inventoryUnitId,
+          inventoryUnitsPerUnit: lot.inventoryUnitsPerUnit,
+          inventoryTrackingStatus: lot.inventoryTrackingStatus,
+          inventoryQuantity: lot.inventoryQuantity == null ? returnQty
+            : Math.round((Number(lot.inventoryQuantity) / Number(lot.quantity)) * returnQty * 1000) / 1000,
+        });
+        await connection.execute(
+          `INSERT INTO material_issue_transaction
+           (itemId, inventoryUnitId, inventoryUnitsPerUnit, inventoryTrackingStatus, inventoryQuantity,
+            warehouseId, transactionType, quantity, unitPrice, sourceTransactionId, createdBy)
+           VALUES (?, ?, ?, ?, ?, ?, 'Return', ?, ?, ?, ?)`,
+          [item.itemId, lot.inventoryUnitId, lot.inventoryUnitsPerUnit, lot.inventoryTrackingStatus,
+            lot.inventoryQuantity == null ? returnQty : Math.round((Number(lot.inventoryQuantity) / Number(lot.quantity)) * returnQty * 1000) / 1000,
+            warehouseId, returnQty, lot.unitPrice, lot.transactionId, req.user.userId],
+        );
+        remaining -= returnQty;
+      }
+      if (remaining > 0) throw Object.assign(new Error("Return quantity exceeds the unreturned issued and collected quantity."), { statusCode: 409 });
+      await connection.execute(
+        "UPDATE material_issue_item SET returnedQuantity = returnedQuantity + ?, balanceQuantity = balanceQuantity - ? WHERE itemId = ?",
+        [quantity, quantity, item.itemId],
+      );
+    }
+    const currentStatus = await recalculateIssue(connection, issue.issueId, issue.status);
+    const body = { issue: await loadIssue(connection, issue.issueId), status: currentStatus };
+    await storePaymentResponse(connection, {
+      userId: req.user.userId, scope: `material-issue-${transactionType.toLowerCase()}:${req.params.id}:${req.params.itemId}`,
+      key: req.get("Idempotency-Key"), requestHash: claim.requestHash, status: 200, body,
+    });
+    await connection.commit();
+    return res.json(body);
+  } catch (error) {
+    await connection.rollback();
+    return next(error);
+  } finally { connection.release(); }
+}
+
+export function collectMaterialIssueItem(req, res, next) {
+  return changeIssueQuantity(req, res, next, "Collection");
+}
+
+export function returnMaterialIssueItem(req, res, next) {
+  return changeIssueQuantity(req, res, next, "Return");
+}
+
+export async function createMaterialIssuePayment(req, res, next) {
+  const connection = await pool.getConnection();
+  try {
+    await requireCurrentIssueSchema(connection);
+    const amount = Number(req.body.amount);
+    if (!Number.isFinite(amount) || amount <= 0 || !validPaymentMethods.includes(req.body.paymentMethod)) {
+      return res.status(400).json({ message: "A positive amount and valid payment method are required." });
+    }
+    await connection.beginTransaction();
+    const issue = await getIssue(connection, req.params.id, true);
+    if (!issue) { await connection.rollback(); return res.status(404).json({ message: "Material issue not found." }); }
+    const scope = `material-issue-payment:${issue.issueId}`;
+    const claim = await claimPaymentRequest(connection, {
+      userId: req.user.userId, scope, key: req.get("Idempotency-Key"),
+      payload: requestPayload(req, { issueId: Number(issue.issueId) }),
+    });
+    if (claim.error) return res.status(claim.error.status).json({ message: claim.error.message });
+    if (claim.replay) { res.set("Idempotency-Replayed", "true"); return res.status(claim.status).json(claim.body); }
+    if (["Pending", "Returned"].includes(issue.status)) {
+      await connection.rollback();
+      return res.status(409).json({ message: "Payments can only be recorded for an issued material issue with an outstanding balance." });
+    }
+    const [[customer]] = await connection.execute("SELECT customerId FROM customer WHERE customerId = ? FOR UPDATE", [issue.customerId]);
+    const [[totals]] = await connection.execute(
+      "SELECT balance FROM material_issue WHERE issueId = ?", [issue.issueId],
+    );
+    const outstanding = Number(totals.balance);
+    if (amount > outstanding + 0.001) { await connection.rollback(); return res.status(400).json({ message: "Payment exceeds the material issue's outstanding balance." }); }
+    const [result] = await connection.execute(
+      `INSERT INTO payment (customerId, userId, paymentDate, amount, paymentMethod, referenceNo, status)
+       VALUES (?, ?, ?, ?, ?, ?, 'Completed')`,
+      [customer.customerId, req.user.userId, req.body.paymentDate || new Date().toISOString().slice(0, 19).replace("T", " "), amount, req.body.paymentMethod, req.body.referenceNo || null],
+    );
+    await connection.execute(
+      "INSERT INTO material_issue_payment_allocation (issueId, paymentId, amount, createdBy) VALUES (?, ?, ?, ?)",
+      [issue.issueId, result.insertId, amount, req.user.userId],
+    );
+    await recalculateIssue(connection, issue.issueId, issue.status);
+    const body = { issue: await loadIssue(connection, issue.issueId), paymentId: result.insertId, allocatedAmount: amount };
+    await storePaymentResponse(connection, {
+      userId: req.user.userId, scope, key: req.get("Idempotency-Key"), requestHash: claim.requestHash, status: 201, body,
+    });
+    await connection.commit();
+    return res.status(201).json(body);
+  } catch (error) { await connection.rollback(); return next(error); }
+  finally { connection.release(); }
 }
 
 export { validStatuses };

@@ -11,7 +11,6 @@ import {
   Modal,
   PageHeader,
   Select,
-  StatusBadge,
   Table,
 } from "../components";
 import StockAdjustmentModal from "../components/inventory/StockAdjustmentModal";
@@ -20,14 +19,11 @@ const PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
 const DEFAULT_PAGE_SIZE = 25;
 
 const statusFilterOptions = [
-  { value: "", label: "All statuses" },
-  { value: "Out of Stock", label: "Out of Stock" },
-  { value: "Low Total Stock", label: "Low Total Stock" },
-  { value: "Replenish Main Shop", label: "Replenish Main Shop" },
-  { value: "Low Total Stock + Replenish Main Shop", label: "Low Total + Replenish" },
-  { value: "Main Shop Low", label: "Main Shop Low" },
-  { value: "Main Shop Out", label: "Main Shop Out" },
-  { value: "Normal", label: "Normal" },
+  { value: "", label: "All stock statuses" },
+  { value: "Out of Stock", label: "Out of stock" },
+  { value: "Low Stock", label: "Low stock" },
+  { value: "Reorder Not Configured", label: "Reorder not configured" },
+  { value: "In Stock", label: "In stock" },
 ];
 
 function getCurrentUser() {
@@ -124,30 +120,53 @@ function ReorderDisplay({ value, unit }) {
   );
 }
 
-function StatusCell({ item }) {
-  const { combinedStatus, totalStatus, mainShopStatus } = item;
-  return (
-    <div className="flex flex-col gap-1">
-      <span className="font-medium">
-        <StatusBadge status={combinedStatus} type="availability" />
-      </span>
-      <div className="flex flex-col gap-0.5 text-xs text-slate-600">
-        <span>
-          <StatusBadge status={totalStatus} type="availability" />
-        </span>
-        <span>
-          <StatusBadge status={mainShopStatus} type="availability" />
-        </span>
-      </div>
-    </div>
-  );
-}
-
 function QuantityCell({ value, unit }) {
   return (
     <span className="font-semibold text-slate-800">
       {formatNumber(value)} {unit}
     </span>
+  );
+}
+
+function UnitStockSummary({ units = [], locationsByUnit = {}, onShowLocations, onHistory }) {
+  return (
+    <div className="space-y-2">
+      {units.map((unit) => (
+        <div key={unit.productUnitId} className="border-b border-slate-100 pb-2 last:border-0 last:pb-0">
+          <p className="font-semibold text-slate-800">{unit.unit}</p>
+          <p className="text-sm text-slate-600">
+            Total: {unit.totalStock == null ? <span className="text-slate-500">No stock record</span> : <QuantityCell value={unit.totalStock} unit={unit.unit} />}
+            {" · "}Reorder: <ReorderDisplay value={unit.totalReorderLevel} unit={unit.unit} />
+          </p>
+          <p className="text-xs text-slate-500">
+            Main Shop: {unit.mainShopStock == null ? "No record" : `${formatNumber(unit.mainShopStock)} ${unit.unit}`}
+            {" · "}Other warehouses: {unit.warehouseStock == null ? "No records" : `${formatNumber(unit.warehouseStock)} ${unit.unit}`}
+          </p>
+          <p className="mt-1 text-sm">
+            <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-semibold ${unit.totalStock == null ? "bg-slate-100 text-slate-700" : Number(unit.totalStock) === 0 ? "bg-red-50 text-red-700" : Number(unit.totalReorderLevel) > 0 && Number(unit.totalStock) <= Number(unit.totalReorderLevel) ? "bg-amber-50 text-amber-800" : Number(unit.totalReorderLevel) > 0 ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-700"}`}>
+              {unit.totalStock == null ? "No stock record" : Number(unit.totalStock) === 0 ? "Out of stock" : Number(unit.totalReorderLevel) > 0 && Number(unit.totalStock) <= Number(unit.totalReorderLevel) ? "Low stock" : Number(unit.totalReorderLevel) > 0 ? "In stock" : "Reorder not configured"}
+            </span>
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <Button type="button" variant="secondary" size="sm" onClick={() => onShowLocations(unit)} aria-expanded={Boolean(locationsByUnit[unit.productUnitId])}>
+              {locationsByUnit[unit.productUnitId] ? "Hide locations" : "View warehouse quantities"}
+            </Button>
+            <Button type="button" variant="ghost" size="sm" onClick={() => onHistory(unit)}>Stock history</Button>
+          </div>
+          {locationsByUnit[unit.productUnitId] && (
+            <ul className="mt-2 space-y-1 rounded-lg bg-slate-50 p-3 text-sm" aria-label={`${unit.unit} stock by warehouse`}>
+              {locationsByUnit[unit.productUnitId].map((location) => (
+                <li key={location.inventoryId} className="flex flex-wrap justify-between gap-x-4">
+                  <span>{location.warehouseName}</span>
+                  <span className="font-medium">{formatNumber(location.quantity)} {unit.unit}</span>
+                </li>
+              ))}
+              {!locationsByUnit[unit.productUnitId].length && <li className="text-slate-500">No inventory record exists for this unit.</li>}
+            </ul>
+          )}
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -161,6 +180,7 @@ export default function InventoryPage() {
     totalPages: 1,
   });
   const [categories, setCategories] = useState([]);
+  const [warehouses, setWarehouses] = useState([]);
   const [summary, setSummary] = useState(null);
   const [loading, setLoading] = useState(true);
   const [loadingSummary, setLoadingSummary] = useState(true);
@@ -169,11 +189,13 @@ export default function InventoryPage() {
   const [search, setSearch] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
+  const [warehouseFilter, setWarehouseFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [selectedInventory, setSelectedInventory] = useState(null);
   const [adjustmentOpen, setAdjustmentOpen] = useState(false);
   const [historyItem, setHistoryItem] = useState(null);
   const [movements, setMovements] = useState([]);
+  const [locationsByUnit, setLocationsByUnit] = useState({});
 
   const currentUser = getCurrentUser();
   const canAdjust = currentUser?.role === "Owner";
@@ -182,6 +204,7 @@ export default function InventoryPage() {
     const params = new URLSearchParams();
     if (search.trim()) params.set("search", search.trim());
     if (categoryFilter) params.set("categoryId", categoryFilter);
+    if (warehouseFilter) params.set("warehouseId", warehouseFilter);
     if (statusFilter) params.set("stockStatus", statusFilter);
     params.set("page", pagination.currentPage);
     params.set("limit", pagination.pageSize);
@@ -189,6 +212,7 @@ export default function InventoryPage() {
   }, [
     search,
     categoryFilter,
+    warehouseFilter,
     statusFilter,
     pagination.currentPage,
     pagination.pageSize,
@@ -231,10 +255,12 @@ export default function InventoryPage() {
     let active = true;
     Promise.all([
       apiRequest("/categories?status=Active"),
+      apiRequest("/warehouses?status=Active"),
     ])
-      .then(([categoryData]) => {
+      .then(([categoryData, warehouseData]) => {
         if (!active) return;
         setCategories(categoryData.categories || []);
+        setWarehouses(warehouseData.warehouses || []);
       })
       .catch((requestError) => {
         if (active) setError(requestError.message);
@@ -253,6 +279,7 @@ export default function InventoryPage() {
   }, [
     search,
     categoryFilter,
+    warehouseFilter,
     statusFilter,
     pagination.currentPage,
     pagination.pageSize,
@@ -282,14 +309,19 @@ export default function InventoryPage() {
       );
       if (cat) filters.push({ label: "Category", value: cat.categoryName });
     }
+    if (warehouseFilter) {
+      const warehouse = warehouses.find((item) => String(item.warehouseId) === String(warehouseFilter));
+      if (warehouse) filters.push({ label: "Warehouse", value: warehouse.warehouseName });
+    }
     if (statusFilter) filters.push({ label: "Status", value: statusFilter });
     return filters;
-  }, [search, categoryFilter, statusFilter, categories]);
+  }, [search, categoryFilter, warehouseFilter, statusFilter, categories, warehouses]);
 
   function clearAllFilters() {
     setSearchInput("");
     setSearch("");
     setCategoryFilter("");
+    setWarehouseFilter("");
     setStatusFilter("");
     setPagination((prev) => ({ ...prev, currentPage: 1 }));
   }
@@ -334,8 +366,21 @@ export default function InventoryPage() {
     }
   }
 
-  const inventoryColumns = useMemo(
-    () => [
+  async function showWarehouseLocations(unit) {
+    if (locationsByUnit[unit.productUnitId]) {
+      setLocationsByUnit((current) => ({ ...current, [unit.productUnitId]: null }));
+      return;
+    }
+    try {
+      const params = new URLSearchParams({ productId: String(unit.productId), productUnitId: String(unit.productUnitId), limit: "100" });
+      const data = await apiRequest(`/inventory?${params}`);
+      setLocationsByUnit((current) => ({ ...current, [unit.productUnitId]: data.inventory || [] }));
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
+
+  const inventoryColumns = [
       {
         key: "productName",
         header: "Product",
@@ -350,43 +395,13 @@ export default function InventoryPage() {
         ),
       },
       {
-        key: "unit",
-        header: "Unit",
-        render: (value) => <span className="text-slate-700">{value}</span>,
-      },
-      {
-        key: "totalStock",
-        header: "Total",
-        render: (value, row) => <QuantityCell value={value} unit={row.unit} />,
-      },
-      {
-        key: "totalReorderLevel",
-        header: "Total Reorder",
-        render: (_value, row) => <ReorderDisplay value={row.totalReorderLevel} unit={row.unit} />,
-      },
-      {
-        key: "mainShopStock",
-        header: "Main Shop",
-        render: (value, row) => <QuantityCell value={value} unit={row.unit} />,
-      },
-      {
-        key: "mainShopReorderLevel",
-        header: "Shop Reorder",
-        render: (_value, row) => <ReorderDisplay value={row.mainShopReorderLevel} unit={row.unit} />,
-      },
-      {
-        key: "warehouseStock",
-        header: "Warehouse",
-        render: (value, row) => <QuantityCell value={value} unit={row.unit} />,
-      },
-      {
-        key: "combinedStatus",
-        header: "Status",
-        render: (_value, row) => <StatusCell item={row} />,
+        key: "stockByUnit",
+        header: "Stock by unit and location",
+        render: (_value, row) => <UnitStockSummary units={row.units} locationsByUnit={locationsByUnit} onShowLocations={showWarehouseLocations} onHistory={(unit) => handleHistory({ ...row, ...unit })} />,
       },
       {
         key: "updatedAt",
-        header: "Updated",
+        header: "Last updated",
         render: (value) => formatDate(value),
       },
       {
@@ -400,50 +415,16 @@ export default function InventoryPage() {
             >
               View
             </Button>
-            {row.mainShopStock <= row.mainShopReorderLevel && row.warehouseStock > 0 && (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  const transferItem = {
-                    ...row,
-                    fromWarehouseId: null,
-                    toWarehouseId: "main",
-                  };
-                  setSelectedInventory(transferItem);
-                  setAdjustmentOpen(false);
-                  navigate(`/inventory/product/${row.productId}`);
-                }}
-              >
-                Replenish
-              </Button>
-            )}
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => handleHistory(row)}
-            >
-              History
-            </Button>
           </div>
         ),
       },
-    ],
-    [navigate    ],
-  );
-
-  const activeFilterOptions = [
-    { key: "out", label: "Out of Stock", value: "Out of Stock" },
-    { key: "low", label: "Low Total Stock", value: "Low Total Stock" },
-    { key: "replenish", label: "Replenish Main Shop", value: "Replenish Main Shop" },
-    { key: "both", label: "Both Issues", value: "Low Total Stock + Replenish Main Shop" },
   ];
 
   return (
     <section>
       <PageHeader
-        title="Inventory"
-        description="One row per product — see total stock, main shop stock, and warehouse stock at a glance."
+        title="Inventory Management"
+        description="View stock quantities, warehouse locations, and replenishment needs. Quantities stay separate for each unit."
       >
         {canAdjust && (
           <Button
@@ -486,24 +467,19 @@ export default function InventoryPage() {
             tone="bg-blue-600"
           />
           <SummaryCard
-            label="Low Total Stock"
+            label="Product units low on stock"
             value={summary.summary?.lowStockCount || 0}
             tone="bg-amber-600"
           />
           <SummaryCard
-            label="Out of Stock"
+            label="Product units out of stock"
             value={summary.summary?.outOfStockCount || 0}
             tone="bg-red-600"
           />
           <SummaryCard
-            label="Replenishment Needed"
-            value={summary.summary?.replenishmentNeeded || 0}
-            tone="bg-amber-400"
-          />
-          <SummaryCard
-            label="Warehouses"
-            value={summary.summary?.storageLocations || 0}
-            tone="bg-green-600"
+            label="Product units without reorder level"
+            value={summary.summary?.reorderNotConfiguredCount || 0}
+            tone="bg-slate-500"
           />
         </div>
       )}
@@ -544,25 +520,17 @@ export default function InventoryPage() {
           placeholder="All statuses"
           containerClassName="mb-0"
         />
+        <Select
+          label="Warehouse"
+          value={warehouseFilter}
+          onChange={(event) => { setWarehouseFilter(event.target.value); setPagination((prev) => ({ ...prev, currentPage: 1 })); }}
+          options={warehouses.map((warehouse) => ({ value: warehouse.warehouseId, label: warehouse.warehouseName }))}
+          placeholder="All warehouses"
+          containerClassName="mb-0"
+        />
       </div>
 
       <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl bg-white px-4 py-3 shadow sm:mt-2">
-        <div className="flex flex-wrap gap-2">
-          {activeFilterOptions.map((opt) => (
-            <Button
-              key={opt.key}
-              variant={statusFilter === opt.value ? "primary" : "secondary"}
-              size="sm"
-              onClick={() => {
-                setStatusFilter(opt.value);
-                setPagination((prev) => ({ ...prev, currentPage: 1 }));
-              }}
-            >
-              {opt.label}
-            </Button>
-          ))}
-        </div>
-
         <div className="ml-auto flex items-center gap-3">
           {activeFilters.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 text-sm text-slate-600">
@@ -620,7 +588,7 @@ export default function InventoryPage() {
           <Table
             columns={inventoryColumns}
             data={inventory}
-            rowKey={(row) => `${row.productId}-${row.productUnitId}`}
+            rowKey="productId"
             loading={false}
             striped
             emptyMessage="No inventory records"

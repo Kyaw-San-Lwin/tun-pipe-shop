@@ -83,7 +83,7 @@ describe("validateInventory", () => {
   });
 
   it("requires non-negative reorderLevel", () => {
-    assert.strictEqual(validateInventory({ productId: 1, warehouseId: 1, productUnitId: 1, quantity: 10, reorderLevel: -1 }), "Reorder level must be zero or greater.");
+    assert.strictEqual(validateInventory({ productId: 1, warehouseId: 1, productUnitId: 1, quantity: 10, reorderLevel: -1 }), "Reorder level must be zero or greater, or left blank.");
   });
 
   it("accepts valid data", () => {
@@ -119,10 +119,10 @@ describe("validateUnit (product unit controller)", () => {
   });
 
   it("rejects negative totalReorderLevel", () => {
-    assert.strictEqual(validateUnit({ unitName: "PCS", unitType: "PCS", conversionType: "Fixed", conversionFactor: 1, totalReorderLevel: -1 }), "Total reorder level must be a non-negative integer.");
+    assert.strictEqual(validateUnit({ unitName: "PCS", unitType: "PCS", conversionType: "Fixed", conversionFactor: 1, totalReorderLevel: -1 }), "Total reorder level must be a non-negative integer or left blank.");
   });
   it("rejects negative mainShopReorderLevel", () => {
-    assert.strictEqual(validateUnit({ unitName: "PCS", unitType: "PCS", conversionType: "Fixed", conversionFactor: 1, mainShopReorderLevel: -5 }), "Main shop reorder level must be a non-negative integer.");
+    assert.strictEqual(validateUnit({ unitName: "PCS", unitType: "PCS", conversionType: "Fixed", conversionFactor: 1, mainShopReorderLevel: -5 }), "Main shop reorder level must be a non-negative integer or left blank.");
   });
   it("accepts valid reorder levels", () => {
     assert.strictEqual(validateUnit({ unitName: "PCS", unitType: "PCS", conversionType: "Fixed", conversionFactor: 1, totalReorderLevel: 10, mainShopReorderLevel: 5 }), null);

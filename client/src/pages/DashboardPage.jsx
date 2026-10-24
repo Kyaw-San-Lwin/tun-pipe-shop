@@ -94,10 +94,11 @@ function RefreshButton({ onRefresh, disabled }) {
 
 const lowStockColumns = [
   { key: "productName", header: "Product" },
-  { key: "warehouseName", header: "Warehouse" },
+  { key: "unit", header: "Unit" },
+  { key: "warehouseName", header: "Stock scope" },
   {
     key: "quantity",
-    header: "Current Qty",
+    header: "Total Qty",
     render: (v) => Number(v || 0).toLocaleString("en-MM"),
   },
   {
@@ -983,7 +984,7 @@ export default function DashboardPage() {
           </div>
 
           <div className="mt-6">
-            <CollapsibleSection title="Recent low stock items">
+            <CollapsibleSection title="Recent low or out-of-stock items">
               {sectionErrors.lowStock && (
                 <Alert type="error" className="mb-3">
                   {sectionErrors.lowStock}
@@ -1008,7 +1009,7 @@ export default function DashboardPage() {
                   pageSize: pageSize,
                   onPageChange: setLowStockPage,
                 }}
-                emptyMessage="No low stock items"
+                emptyMessage="No low or out-of-stock items"
               />
             </CollapsibleSection>
           </div>

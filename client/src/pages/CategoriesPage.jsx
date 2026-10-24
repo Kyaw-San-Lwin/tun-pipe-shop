@@ -181,9 +181,11 @@ export default function CategoriesPage() {
                   <td className="px-6 py-4">{category.description || "—"}</td>
                   <td className="px-6 py-4"><StatusBadge status={category.status} /></td>
                     <td className="px-6 py-4">
-                    <Button variant="ghost" size="sm" onClick={() => { setSelectedCategory(category); setIsFormOpen(true); }}>Edit</Button>
-                    <Button variant="destructive" size="sm" onClick={() => toggleStatus(category)}>{category.status === "Active" ? "Deactivate" : "Activate"}</Button>
-                  </td>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button variant="outline" size="sm" onClick={() => { setSelectedCategory(category); setIsFormOpen(true); }}>Edit</Button>
+                        <Button variant="destructive" size="sm" onClick={() => toggleStatus(category)}>{category.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                      </div>
+                    </td>
                 </tr>
               ))}
             </tbody>

@@ -183,8 +183,10 @@ export default function SuppliersPage() {
                   <td className="px-6 py-4">{supplier.address || "—"}</td>
                   <td className="px-6 py-4"><StatusBadge status={supplier.status} /></td>
                   <td className="px-6 py-4">
-                    <Button variant="ghost" size="sm" className="mr-2" onClick={() => { setSelected(supplier); setOpen(true); }}>Edit</Button>
-                    <Button variant="destructive" size="sm" onClick={() => toggle(supplier)}>{supplier.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button variant="outline" size="sm" onClick={() => { setSelected(supplier); setOpen(true); }}>Edit</Button>
+                      <Button variant="destructive" size="sm" onClick={() => toggle(supplier)}>{supplier.status === "Active" ? "Deactivate" : "Activate"}</Button>
+                    </div>
                   </td>
                 </tr>
               ))}

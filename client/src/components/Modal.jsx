@@ -4,7 +4,7 @@ function XIcon() {
   return <span aria-hidden="true" className="text-current">✕</span>;
 }
 
-export default function Modal({ isOpen, onClose, title, children, size = "lg", actions, className = "" }) {
+export default function Modal({ isOpen, onClose, title, children, size = "lg", actions, className = "", closeDisabled = false }) {
   const sizeClasses = {
     sm: "max-w-sm",
     md: "max-w-md",
@@ -41,17 +41,39 @@ export default function Modal({ isOpen, onClose, title, children, size = "lg", a
     if (!isOpen) return;
 
     function handleEscape(event) {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !closeDisabled) {
         onClose();
+        return;
+      }
+
+      if (event.key === "Tab") {
+        const focusable = contentRef.current?.querySelectorAll(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        if (!focusable?.length) {
+          event.preventDefault();
+          contentRef.current?.focus();
+          return;
+        }
+
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && (document.activeElement === first || !contentRef.current?.contains(document.activeElement))) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && (document.activeElement === last || !contentRef.current?.contains(document.activeElement))) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     }
 
     document.addEventListener("keydown", handleEscape);
     return () => document.removeEventListener("keydown", handleEscape);
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, closeDisabled]);
 
   function handleOverlayClick(event) {
-    if (event.target === event.currentTarget) {
+    if (event.target === event.currentTarget && !closeDisabled) {
       onClose();
     }
   }
@@ -76,6 +98,7 @@ export default function Modal({ isOpen, onClose, title, children, size = "lg", a
           <button
             type="button"
             onClick={onClose}
+            disabled={closeDisabled}
             className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-700"
             aria-label="Close"
           >

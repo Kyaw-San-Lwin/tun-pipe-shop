@@ -1,3 +1,5 @@
+import { getUserFriendlyError, mapApiError } from "./errors";
+
 const configuredApiUrl = import.meta.env.VITE_API_URL || "/api";
 const API_URL = configuredApiUrl.replace(/\/$/, "");
 
@@ -12,10 +14,16 @@ export async function apiRequest(path, options = {}) {
     headers.set("Authorization", `Bearer ${token}`);
   }
 
-  const response = await fetch(`${API_URL}${path}`, {
-    ...options,
-    headers,
-  });
+  let response;
+  try {
+    response = await fetch(`${API_URL}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
+    throw new Error(getUserFriendlyError(error), { cause: error });
+  }
 
   if (response.status === 204) {
     return null;
@@ -27,10 +35,10 @@ export async function apiRequest(path, options = {}) {
     try {
       data = await response.json();
     } catch {
-      throw new Error("Server returned an invalid JSON response.");
+      throw new Error(mapApiError({ invalidResponse: true }));
     }
   } else if (response.ok) {
-    throw new Error("Server returned an unexpected response.");
+    throw new Error(mapApiError({ invalidResponse: true }));
   } else {
     data = {};
   }
@@ -43,7 +51,10 @@ export async function apiRequest(path, options = {}) {
       localStorage.removeItem("authUser");
       window.dispatchEvent(new CustomEvent("auth:expired"));
     }
-    throw new Error(data.message || `Request failed with status ${response.status}.`);
+    const error = new Error(mapApiError({ status: response.status, payload: data, path }));
+    error.status = response.status;
+    error.code = data?.code;
+    throw error;
   }
 
   return data;

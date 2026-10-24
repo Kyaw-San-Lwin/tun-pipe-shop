@@ -69,3 +69,16 @@ test("Staff cannot see Reports or access its protected route", async ({ page }) 
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByRole("link", { name: "Reports" })).toHaveCount(0);
 });
+
+test("small-screen sidebar keeps item names available and closes after navigation", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await signInAs(page, "Staff");
+
+  await page.goto("/");
+  const productsLink = page.getByRole("link", { name: "Products" });
+  await expect(productsLink).toBeVisible();
+  await productsLink.click();
+  await expect(page).toHaveURL(/\/products$/);
+  await expect(page.locator("aside")).toHaveClass(/w-16/);
+  await expect(page.getByRole("button", { name: "Expand sidebar" })).toBeVisible();
+});

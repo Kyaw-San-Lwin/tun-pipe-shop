@@ -101,7 +101,11 @@ export async function getPaymentDetail(req, res, next) {
     );
     if (!payments[0]) return res.status(404).json({ message: "Payment not found." });
     const allocations = await getPaymentAllocations(req.params.id);
-    return res.json({ payment: payments[0], allocations });
+    const [materialIssueAllocations] = await pool.execute(
+      "SELECT allocationId, paymentId, issueId, amount, allocatedAt FROM material_issue_payment_allocation WHERE paymentId = ?",
+      [req.params.id],
+    );
+    return res.json({ payment: payments[0], allocations, materialIssueAllocations });
   } catch (error) {
     return next(error);
   }

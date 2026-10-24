@@ -1,0 +1,38 @@
+{
+  "source": "reviewed test-bootstrap definitions plus tracked application migration requirements",
+  "database": "tun_pipe_shop_test",
+  "charset": "utf8mb4",
+  "collation": "utf8mb4_0900_ai_ci",
+  "tables": {
+    "category": "bb2f674bba84e8c416dd185e2ec142e2e5e79c6bbd4ecf7ba7142c4f656eb8b9",
+    "checkout_idempotency": "08898c403405a3ab714bfc330b63ce58b2a9c04d6c01e4589916936f1488bcb8",
+    "customer": "34481030246e94c828016f644b33b886b3ad74338afa613bfd76fea35114237d",
+    "delivery": "d2f51547dbd5638b1b6b84b93428e3913d80ee86381cdc1ebe50de0c8378d21d",
+    "external_procurement": "9ad4b584f0a3fdd1ea4b7cfb1cef7e03351f641be20279856ae715b78445e394",
+    "goods_receipt": "9349b550cc86774c7a993320b7b4fbc50fab72f0568109b6c6c615372fba0ee2",
+    "inventory": "0614b9ed42481abaac0e49c1cbf58309b4f80c8f2592925e2f4aff8871e6c069",
+    "inventory_movement": "f6f21f4d3a3479490b68c8a785ddb9fdd16178b35c1ef6bebea8456df7aa0fee",
+    "material_issue": "1b767451a064087a244d337eae70397216b0612f5391d8c02346c48b68e98af1",
+    "material_issue_item": "c129c82e992c9234e69aabddae7af274afeac921b5135eb6f7f37dd5ad8e2f5a",
+    "payment": "8d87e1afb871f35e9591bcab4dcc18a117a9a41ec88cc3adab47c53dec232b0f",
+    "payment_allocation": "212d2e73c9241a0df5a2a888be0495a83b545c5536cfbfce88692095779b352c",
+    "payment_idempotency": "5b048144052836c7c356571827f78b6e223ea522261b1b9853a3e67da926d922",
+    "pricing_rule": "b70c4567bb443104676e9c4108c33d06075e27cbe9377fbb18b97c7731781215",
+    "product": "377b1e7dfb0dedf2861f84191da89b7fef8dc70900c8995d5565de8262729f2e",
+    "product_unit": "d874bb468eacfacfaa295dece9e86cf29583aa3b4980f5f2e4a28bf9f7fbe8b3",
+    "receipt_allocation": "a3ce743f8f9af59c5c964aecb5a2e97612f8763b04a74e7e701cbe4aece687bf",
+    "sale": "78b36a3f2afb9b550bc9def4c87c7bd23566280f16c39bfdcfeaedd097ef8205",
+    "sale_fulfilment_allocation": "02aae5a28ad296ec74cbaaa838290d2c2a0888a8abea81856c98f5c4ddd431f6",
+    "sale_item": "9966ffcdfdab6bf456696fe19fb70179956081d2cd401490137ca7d4fbb6e8dc",
+    "sales_return": "c80ac160b8174f174fc8f83384c02d19caa4ece4338dd27f504600d6e41086b7",
+    "sales_return_idempotency": "4a2c3682b42de2bf653bd62b577914702c8da4bbf23329f51febc8baabe96467",
+    "sales_return_item": "7f6f6ea8d0d21e90916882028b18337fcd3b05fb81f8b7cf53e42594726873f6",
+    "supplier": "cccfd136b3ad5c7ca4f79228756d47be5321f5cff193bd0302d18559c180efc5",
+    "user": "b3e5ac6e34907c45c839e1a7a95fedce80f41c8b735075e04bcd7c5d33c3eb17",
+    "warehouse": "12e4d0da76fbd1a4c176a6e79b18efb7729c442c56b5a0e7adcf014d8811e1dd"
+  },
+  "views": {
+    "v_inventory_overview": "e3b8ba7f15fb0463d6db3479feeb67885345275b74c9afd6e290479be4e08f71"
+  },
+  "migrationChecksum": "8ed7d696f456569e8a10ea2c80e31f0bb25e627602b5d653170ae223c0362d25"
+}

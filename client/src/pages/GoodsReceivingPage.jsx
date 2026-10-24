@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api/client";
 import { Button, Modal, StatusBadge, Alert, LoadingState, EmptyState, Input, Select, PageHeader } from "../components";
 import { checkoutIdempotencyKey, clearCheckoutIdempotencyKey } from "../utils/idempotency";
+import useAsyncSubmit from "../hooks/useAsyncSubmit";
 
 function GoodsReceiptModal({ onClose, onSave, products, suppliers, unitsByProduct }) {
+  const { pending, error, run } = useAsyncSubmit();
   const [formData, setFormData] = useState({
     supplierId: "",
     productId: "",
@@ -19,23 +21,25 @@ function GoodsReceiptModal({ onClose, onSave, products, suppliers, unitsByProduc
 
   function submit(event) {
     event.preventDefault();
-    onSave(formData);
+    run(() => onSave(formData));
   }
 
   return (
     <Modal
       isOpen={true}
       onClose={onClose}
+      closeDisabled={pending}
       title="Receive Goods"
       size="md"
       actions={
         <>
-          <Button variant="secondary" size="sm" onClick={onClose}>Cancel</Button>
-          <Button type="submit" variant="primary" size="sm" form="goods-receipt-form">Save</Button>
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={pending}>Cancel</Button>
+          <Button type="submit" variant="primary" size="sm" form="goods-receipt-form" loading={pending}>{pending ? "Receiving..." : "Save"}</Button>
         </>
       }
     >
       <form id="goods-receipt-form" onSubmit={submit} className="space-y-4">
+        {error && <Alert type="error">{error}</Alert>}
         <Select
           label="Supplier"
           value={formData.supplierId}
@@ -107,6 +111,7 @@ function GoodsReceiptModal({ onClose, onSave, products, suppliers, unitsByProduc
 }
 
 function AllocationModal({ receipt, onClose, onSave, warehouses, customers }) {
+  const { pending, error, run } = useAsyncSubmit();
   const [destinationType, setDestinationType] = useState("Warehouse");
   const [destinationId, setDestinationId] = useState("");
   const [quantity, setQuantity] = useState("");
@@ -119,14 +124,14 @@ function AllocationModal({ receipt, onClose, onSave, warehouses, customers }) {
 
   function submit(event) {
     event.preventDefault();
-    onSave({
+    run(() => onSave({
       receiptId: receipt.receiptId,
       productId: receipt.productId,
       destinationType,
       warehouseId: destinationType === "Warehouse" ? Number(destinationId) : null,
       customerId: destinationType === "Customer" ? Number(destinationId) : null,
       quantity: Number(quantity),
-    });
+    }));
   }
 
   const destinationOptions = destinationType === "Warehouse" ? warehouses : customers;
@@ -135,16 +140,18 @@ function AllocationModal({ receipt, onClose, onSave, warehouses, customers }) {
     <Modal
       isOpen={true}
       onClose={onClose}
+      closeDisabled={pending}
       title={`Allocate Receipt #${receipt.receiptId}`}
       size="md"
       actions={
         <>
-          <Button variant="secondary" size="sm" onClick={onClose}>Cancel</Button>
-          <Button type="submit" variant="primary" size="sm" form="allocation-form">Allocate</Button>
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={pending}>Cancel</Button>
+          <Button type="submit" variant="primary" size="sm" form="allocation-form" loading={pending}>{pending ? "Allocating..." : "Allocate"}</Button>
         </>
       }
     >
       <form id="allocation-form" onSubmit={submit}>
+        {error && <Alert type="error">{error}</Alert>}
         <p className="mt-2 text-sm text-slate-600">
           Product: <span className="font-medium">{receipt.productName}</span>
           &nbsp;|&nbsp; Total received: <span className="font-medium">{receipt.quantity}</span> {receipt.purchaseUnit}
@@ -257,6 +264,7 @@ function ReceiptDetailModal({ receipt, onClose, onAllocate }) {
 
 export default function GoodsReceivingPage() {
   const allocationKeyRef = useRef(null);
+  const receiptKeyRef = useRef(null);
   const [receipts, setReceipts] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
   const [products, setProducts] = useState([]);
@@ -321,19 +329,26 @@ export default function GoodsReceivingPage() {
   }, [statusFilter, search]);
 
   async function saveReceipt(formData) {
+    const payload = {
+      supplierId: Number(formData.supplierId),
+      productId: Number(formData.productId),
+      quantity: Number(formData.quantity),
+      productUnitId: Number(formData.productUnitId),
+      unitCost: Number(formData.unitCost),
+      notes: formData.notes || null,
+    };
+    const receiptScope = "goods-receipt-create";
+    const idempotencyKey = checkoutIdempotencyKey(receiptKeyRef, payload, receiptScope);
+    await apiRequest("/goods-receipts", {
+      method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify(payload),
+    });
+    clearCheckoutIdempotencyKey(receiptKeyRef, receiptScope);
+    setMessage("Goods receipt created.");
+    setModalMode(null);
+    setSelectedReceipt(null);
     try {
-      const payload = {
-        supplierId: Number(formData.supplierId),
-        productId: Number(formData.productId),
-        quantity: Number(formData.quantity),
-        productUnitId: Number(formData.productUnitId),
-        unitCost: Number(formData.unitCost),
-        notes: formData.notes || null,
-      };
-      await apiRequest("/goods-receipts", { method: "POST", body: JSON.stringify(payload) });
-      setMessage("Goods receipt created.");
-      setModalMode(null);
-      setSelectedReceipt(null);
       const params = new URLSearchParams();
       if (statusFilter) params.set("status", statusFilter);
       if (search) params.set("search", search);
@@ -344,19 +359,25 @@ export default function GoodsReceivingPage() {
     }
   }
 
+  function closeReceiptModal() {
+    clearCheckoutIdempotencyKey(receiptKeyRef, "goods-receipt-create");
+    setModalMode(null);
+    setSelectedReceipt(null);
+  }
+
   async function saveAllocation(allocationData) {
+    const allocationScope = `receipt-allocation-${allocationData.receiptId}`;
+    const idempotencyKey = checkoutIdempotencyKey(allocationKeyRef, allocationData, allocationScope);
+    await apiRequest(`/goods-receipts/${allocationData.receiptId}/allocate`, {
+      method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify(allocationData),
+    });
+    clearCheckoutIdempotencyKey(allocationKeyRef, allocationScope);
+    setMessage("Goods allocated to warehouse.");
+    setModalMode(null);
+    setSelectedReceipt(null);
     try {
-      const allocationScope = `receipt-allocation-${allocationData.receiptId}`;
-      const idempotencyKey = checkoutIdempotencyKey(allocationKeyRef, allocationData, allocationScope);
-      await apiRequest(`/goods-receipts/${allocationData.receiptId}/allocate`, {
-        method: "POST",
-        headers: { "Idempotency-Key": idempotencyKey },
-        body: JSON.stringify(allocationData),
-      });
-      clearCheckoutIdempotencyKey(allocationKeyRef, allocationScope);
-      setMessage("Goods allocated to warehouse.");
-      setModalMode(null);
-      setSelectedReceipt(null);
       const params = new URLSearchParams();
       if (statusFilter) params.set("status", statusFilter);
       if (search) params.set("search", search);
@@ -419,7 +440,7 @@ export default function GoodsReceivingPage() {
             .then((data) => setReceipts(data.receipts))
             .catch((requestError) => setError(requestError.message))
             .finally(() => setLoading(false));
-        }} className="h-fit self-end">
+        }} className="h-11 self-end">
           Refresh
         </Button>
       </div>
@@ -461,7 +482,7 @@ export default function GoodsReceivingPage() {
 
       {modalMode === "receipt" && (
         <GoodsReceiptModal
-          onClose={() => setModalMode(null)}
+          onClose={closeReceiptModal}
           onSave={saveReceipt}
           products={products}
           suppliers={suppliers}

@@ -312,10 +312,10 @@ export default function CustomersPage() {
                     <StatusBadge status={customer.status} />
                   </td>
                   <td className="px-6 py-4">
+                    <div className="flex flex-wrap items-center gap-2">
                     <Button
-                      variant="ghost"
+                      variant="outline"
                       size="sm"
-                      className="mr-2"
                       onClick={() => {
                         setSelected(customer);
                         setOpen(true);
@@ -330,6 +330,7 @@ export default function CustomersPage() {
                     >
                       {customer.status === "Active" ? "Deactivate" : "Activate"}
                     </Button>
+                    </div>
                   </td>
                 </tr>
               ))}

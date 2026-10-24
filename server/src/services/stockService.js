@@ -36,6 +36,76 @@ function buildStockError(message) {
   return error;
 }
 
+async function getStockPolicy(connection, productId, productUnitId) {
+  const [[policy]] = await connection.execute(
+    "SELECT inventoryTrackingStatus, inventoryUnitId FROM product WHERE productId = ? FOR UPDATE",
+    [productId],
+  );
+  if (!policy || !policy.inventoryTrackingStatus || policy.inventoryTrackingStatus === "Unconfigured") {
+    return { trackingStatus: "Unconfigured", inventoryUnitId: Number(productUnitId) };
+  }
+  return { trackingStatus: policy.inventoryTrackingStatus, inventoryUnitId: policy.inventoryUnitId };
+}
+
+export async function resolveInventoryQuantity(connection, {
+  productId, productUnitId, quantity, inventoryUnitId, inventoryUnitsPerUnit,
+  inventoryQuantity, inventoryTrackingStatus,
+}) {
+  if (inventoryTrackingStatus === "Untracked") {
+    return { trackingStatus: "Untracked", inventoryUnitId: null, inventoryUnitsPerUnit: null, inventoryQuantity: null };
+  }
+  if (inventoryUnitId && inventoryUnitsPerUnit != null && inventoryQuantity != null) {
+    const snapshotQuantity = Number(inventoryQuantity);
+    if (!Number.isFinite(snapshotQuantity) || snapshotQuantity <= 0 || !hasSupportedPrecision(snapshotQuantity)) {
+      throw buildStockError("This conversion cannot be represented at the inventory system's 0.001-unit precision. Adjust the quantity or conversion.");
+    }
+    return {
+      trackingStatus: inventoryTrackingStatus || "Snapshot",
+      inventoryUnitId: Number(inventoryUnitId),
+      inventoryUnitsPerUnit: Number(inventoryUnitsPerUnit),
+      inventoryQuantity: normalizeQuantity(snapshotQuantity),
+    };
+  }
+
+  const [[config]] = await connection.execute(
+    `SELECT p.inventoryTrackingStatus, p.inventoryUnitId, pu.inventoryUnitsPerUnit
+       FROM product p JOIN product_unit pu ON pu.productUnitId = ? AND pu.productId = p.productId
+      WHERE p.productId = ? FOR UPDATE`,
+    [productUnitId, productId],
+  );
+  // An absent policy is legacy behavior (also useful for old data while the
+  // owner has not yet classified it); never infer a conversion from unit names.
+  if (!config || !config.inventoryTrackingStatus || config.inventoryTrackingStatus === "Unconfigured") {
+    return {
+      trackingStatus: "Unconfigured",
+      inventoryUnitId: Number(productUnitId),
+      inventoryUnitsPerUnit: 1,
+      inventoryQuantity: normalizeQuantity(Number(quantity)),
+    };
+  }
+  if (config.inventoryTrackingStatus === "Untracked") {
+    return { trackingStatus: "Untracked", inventoryUnitId: null, inventoryUnitsPerUnit: null, inventoryQuantity: null };
+  }
+  const resolvedUnitId = Number(inventoryUnitId || config.inventoryUnitId);
+  if (!resolvedUnitId) throw buildStockError("Set an inventory-tracking unit before changing this product's stock.");
+  const factor = inventoryUnitsPerUnit == null
+    ? (Number(productUnitId) === resolvedUnitId ? 1 : Number(config.inventoryUnitsPerUnit))
+    : Number(inventoryUnitsPerUnit);
+  if (!Number.isFinite(factor) || factor <= 0) {
+    throw buildStockError("No verified conversion is configured for this unit. Use the inventory unit or configure its conversion first.");
+  }
+  const converted = inventoryQuantity == null ? Number(quantity) * factor : Number(inventoryQuantity);
+  if (!Number.isFinite(converted) || converted <= 0 || !hasSupportedPrecision(converted)) {
+    throw buildStockError("This conversion cannot be represented at the inventory system's 0.001-unit precision. Adjust the quantity or conversion.");
+  }
+  return {
+    trackingStatus: "Tracked",
+    inventoryUnitId: resolvedUnitId,
+    inventoryUnitsPerUnit: factor,
+    inventoryQuantity: normalizeQuantity(converted),
+  };
+}
+
 export async function findInventoryRecord(connection, productId, productUnitId, warehouseId) {
   const [rows] = await connection.execute(
     `SELECT i.inventoryId, i.productId, i.warehouseId, i.productUnitId,
@@ -104,6 +174,10 @@ export async function addStock(connection, addData) {
     reason,
     createdBy,
     allowDecimal = false,
+    inventoryUnitId: snapshotUnitId,
+    inventoryUnitsPerUnit: snapshotFactor,
+    inventoryQuantity: snapshotQuantity,
+    inventoryTrackingStatus: snapshotTrackingStatus,
   } = addData;
 
   if (!validateMovementType(movementType)) {
@@ -117,10 +191,32 @@ export async function addStock(connection, addData) {
       : "Quantity must be a positive integer.");
   }
   const qty = normalizeQuantity(rawQuantity);
+  const stock = await resolveInventoryQuantity(connection, {
+    productId, productUnitId, quantity: qty, inventoryUnitId: snapshotUnitId,
+    inventoryUnitsPerUnit: snapshotFactor, inventoryQuantity: snapshotQuantity,
+    inventoryTrackingStatus: snapshotTrackingStatus,
+  });
+  if (stock.trackingStatus === "Untracked") {
+    return { untracked: true, inventoryUnitId: null, quantity: null };
+  }
+  const stockUnitId = stock.inventoryUnitId;
+  const stockQty = stock.inventoryQuantity;
 
-  const record = await getOrCreateInventoryRecord(connection, productId, productUnitId, warehouseId, createdBy);
+  await connection.execute(
+    `INSERT INTO inventory (productId, warehouseId, productUnitId, quantity, reorderLevel, updatedBy)
+     VALUES (?, ?, ?, 0, 0, ?)
+     ON DUPLICATE KEY UPDATE inventoryId = LAST_INSERT_ID(inventoryId)`,
+    [productId, warehouseId, stockUnitId, createdBy || null],
+  );
+  const [lockedRows] = await connection.execute(
+    `SELECT inventoryId, productId, warehouseId, productUnitId, quantity, reorderLevel, updatedAt, updatedBy
+       FROM inventory WHERE productId = ? AND productUnitId = ? AND warehouseId = ? FOR UPDATE`,
+    [productId, stockUnitId, warehouseId],
+  );
+  const record = lockedRows[0];
+  if (!record) throw new Error("Could not lock or create inventory record.");
 
-  const quantityAfter = normalizeQuantity(Number(record.quantity) + qty);
+  const quantityAfter = normalizeQuantity(Number(record.quantity) + stockQty);
 
   await connection.execute(
     "UPDATE inventory SET quantity = ?, updatedBy = ? WHERE inventoryId = ?",
@@ -131,15 +227,15 @@ export async function addStock(connection, addData) {
     inventoryId: record.inventoryId,
     productId,
     warehouseId,
-    productUnitId,
-    quantityDelta: qty,
+    productUnitId: stockUnitId,
+    quantityDelta: stockQty,
     quantityAfter,
     movementType,
     reason,
     createdBy,
   });
 
-  return { ...record, quantity: quantityAfter };
+  return { ...record, quantity: quantityAfter, ...stock };
 }
 
 export async function deductStock(connection, deductData) {
@@ -152,6 +248,10 @@ export async function deductStock(connection, deductData) {
     createdBy,
     targetWarehouseId,
     allowDecimal = false,
+    inventoryUnitId: snapshotUnitId,
+    inventoryUnitsPerUnit: snapshotFactor,
+    inventoryQuantity: snapshotQuantity,
+    inventoryTrackingStatus: snapshotTrackingStatus,
   } = deductData;
 
   if (!validateMovementType(movementType)) {
@@ -165,8 +265,19 @@ export async function deductStock(connection, deductData) {
       : "Quantity must be a positive integer.");
   }
   const requestedQty = normalizeQuantity(rawQuantity);
+  const stock = await resolveInventoryQuantity(connection, {
+    productId, productUnitId, quantity: requestedQty, inventoryUnitId: snapshotUnitId,
+    inventoryUnitsPerUnit: snapshotFactor, inventoryQuantity: snapshotQuantity,
+    inventoryTrackingStatus: snapshotTrackingStatus,
+  });
+  if (stock.trackingStatus === "Untracked") {
+    if (!deductData.allowUntracked) throw buildStockError("This product is not inventory-tracked and cannot be issued from stock.");
+    return { movements: [], totalDeducted: 0, untracked: true, ...stock };
+  }
+  const stockUnitId = stock.inventoryUnitId;
+  const stockRequestedQty = stock.inventoryQuantity;
 
-  let remaining = requestedQty;
+  let remaining = stockRequestedQty;
   let totalAvailable = 0;
   const movements = [];
 
@@ -177,7 +288,7 @@ export async function deductStock(connection, deductData) {
         WHERE i.productId = ? AND i.productUnitId = ? AND i.warehouseId = ? AND i.quantity > 0
         ORDER BY i.warehouseId
         FOR UPDATE`,
-      [productId, productUnitId, targetWarehouseId],
+      [productId, stockUnitId, targetWarehouseId],
     );
     const records = rows;
 
@@ -199,7 +310,7 @@ export async function deductStock(connection, deductData) {
         inventoryId: record.inventoryId,
         productId,
         warehouseId: record.warehouseId,
-        productUnitId,
+        productUnitId: stockUnitId,
         quantityDelta: -deduct,
         quantityAfter,
         movementType,
@@ -216,7 +327,7 @@ export async function deductStock(connection, deductData) {
         WHERE i.productId = ? AND i.productUnitId = ? AND i.quantity > 0
         ORDER BY i.warehouseId, i.quantity DESC
         FOR UPDATE`,
-      [productId, productUnitId],
+      [productId, stockUnitId],
     );
     const records = rows;
 
@@ -238,7 +349,7 @@ export async function deductStock(connection, deductData) {
         inventoryId: record.inventoryId,
         productId,
         warehouseId: record.warehouseId,
-        productUnitId,
+        productUnitId: stockUnitId,
         quantityDelta: -deduct,
         quantityAfter,
         movementType,
@@ -252,11 +363,11 @@ export async function deductStock(connection, deductData) {
 
   if (remaining > 0) {
     throw buildStockError(
-      `Insufficient stock for product unit ${productUnitId} in warehouse ${targetWarehouseId || "all"}. Requested: ${requestedQty}, Available: ${totalAvailable}`,
+      `Insufficient stock for inventory unit ${stockUnitId} in warehouse ${targetWarehouseId || "all"}. Requested: ${stockRequestedQty}, Available: ${totalAvailable}`,
     );
   }
 
-  return { movements, totalDeducted: normalizeQuantity(requestedQty - remaining) };
+  return { movements, totalDeducted: normalizeQuantity(stockRequestedQty - remaining), ...stock };
 }
 
 export async function adjustStock(connection, adjustData) {
@@ -289,6 +400,14 @@ export async function adjustStock(connection, adjustData) {
   const inventory = rows[0];
   if (!inventory) {
     throw buildStockError("Inventory record not found.");
+  }
+
+  const stockPolicy = await getStockPolicy(connection, inventory.productId, inventory.productUnitId);
+  if (stockPolicy.trackingStatus === "Untracked") {
+    throw buildStockError("This product is configured as untracked and cannot receive inventory adjustments.");
+  }
+  if (stockPolicy.trackingStatus === "Tracked" && Number(stockPolicy.inventoryUnitId) !== Number(inventory.productUnitId)) {
+    throw buildStockError("Adjustments must use the product's configured inventory-tracking unit.");
   }
 
   const quantityAfter = Number(inventory.quantity) + delta;
@@ -330,6 +449,14 @@ export async function transferStock(connection, transferData) {
 
   if (fromWarehouseId === toWarehouseId) {
     throw buildStockError("Source and destination warehouses must differ.");
+  }
+
+  const stockPolicy = await getStockPolicy(connection, productId, productUnitId);
+  if (stockPolicy.trackingStatus === "Untracked") {
+    throw buildStockError("This product is configured as untracked and cannot be transferred.");
+  }
+  if (stockPolicy.trackingStatus === "Tracked" && Number(stockPolicy.inventoryUnitId) !== Number(productUnitId)) {
+    throw buildStockError("Transfers must use the product's configured inventory-tracking unit.");
   }
 
   const transferQty = Number(quantity);

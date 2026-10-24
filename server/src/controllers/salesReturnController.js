@@ -159,7 +159,8 @@ export async function createSalesReturn(req, res, next) {
     }
 
     const [saleItems] = await connection.execute(
-      `SELECT saleItemId, productId, productUnitId, quantity, unitPrice
+      `SELECT saleItemId, productId, productUnitId, inventoryUnitId, inventoryUnitsPerUnit,
+              inventoryTrackingStatus, inventoryQuantity, quantity, unitPrice
          FROM sale_item WHERE saleId = ? ORDER BY saleItemId FOR UPDATE`,
       [data.saleId],
     );
@@ -199,7 +200,19 @@ export async function createSalesReturn(req, res, next) {
         await connection.rollback();
         return res.status(400).json({ message: "Return price must match the original sale price." });
       }
-      normalizedItems.push({ ...item, productId: Number(item.productId), productUnitId: Number(item.productUnitId), quantity, unitPrice });
+      normalizedItems.push({
+        ...item,
+        productId: Number(item.productId),
+        productUnitId: Number(item.productUnitId),
+        quantity,
+        unitPrice,
+        inventoryUnitId: soldLine.inventoryUnitId,
+        inventoryUnitsPerUnit: soldLine.inventoryUnitsPerUnit,
+        inventoryTrackingStatus: soldLine.inventoryTrackingStatus,
+        inventoryQuantity: soldLine.inventoryQuantity == null
+          ? quantity
+          : Math.round((Number(soldLine.inventoryQuantity) / Number(soldLine.quantity)) * quantity * 1000) / 1000,
+      });
     }
     const totalAmount = normalizedItems.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
 
@@ -218,7 +231,8 @@ export async function createSalesReturn(req, res, next) {
       const unitPrice = item.unitPrice;
       const subtotal = quantity * unitPrice;
 
-      if (data.status === "Completed" || !data.status) {
+      if ((data.status === "Completed" || !data.status) && item.inventoryTrackingStatus !== "Untracked") {
+        const stockUnitId = Number(item.inventoryUnitId) || productUnitId;
         let warehouseId = item.warehouseId ? Number(item.warehouseId) : null;
 
         if (!warehouseId) {
@@ -227,7 +241,7 @@ export async function createSalesReturn(req, res, next) {
               JOIN warehouse w ON w.warehouseId = i.warehouseId AND w.status = 'Active'
               WHERE i.productId = ? AND i.productUnitId = ? AND i.quantity > 0
               ORDER BY i.warehouseId LIMIT 1`,
-            [productId, productUnitId],
+            [productId, stockUnitId],
           );
           if (existingInv[0]) {
             warehouseId = existingInv[0].warehouseId;
@@ -259,6 +273,10 @@ export async function createSalesReturn(req, res, next) {
           productUnitId,
           warehouseId,
           quantity,
+          inventoryUnitId: item.inventoryUnitId,
+          inventoryUnitsPerUnit: item.inventoryUnitsPerUnit,
+          inventoryTrackingStatus: item.inventoryTrackingStatus,
+          inventoryQuantity: item.inventoryQuantity,
           movementType: "Return",
           reason: `Return from sale #${data.saleId}`,
           createdBy: req.user.userId,
@@ -267,9 +285,12 @@ export async function createSalesReturn(req, res, next) {
       }
 
       await connection.execute(
-        `INSERT INTO sales_return_item (returnId, productId, productUnitId, quantity, unitPrice, subtotal)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [returnId, productId, productUnitId, quantity, unitPrice, subtotal],
+        `INSERT INTO sales_return_item
+          (returnId, productId, productUnitId, inventoryUnitId, inventoryUnitsPerUnit,
+           inventoryTrackingStatus, inventoryQuantity, quantity, unitPrice, subtotal)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [returnId, productId, productUnitId, item.inventoryUnitId, item.inventoryUnitsPerUnit,
+          item.inventoryTrackingStatus, item.inventoryQuantity, quantity, unitPrice, subtotal],
       );
     }
 

@@ -29,6 +29,7 @@ import UsersPage from "./pages/UsersPage";
 import ProductSearchPage from "./pages/ProductSearchPage";
 import ForecastingPage from "./pages/ForecastingPage";
 import ReportsPage from "./pages/ReportsPage";
+import MyProfilePage from "./pages/MyProfilePage";
 import { AppLayout } from "./components/layout";
 
 function getAuthUser() {
@@ -75,11 +76,20 @@ function AuthenticatedLayout() {
 
   useEffect(() => {
     const handleAuthExpired = () => {
+      setCurrentUser(null);
       navigate("/login", { replace: true });
     };
+    const handleUserUpdated = (event) => {
+      const updatedUser = event.detail;
+      if (!updatedUser) return;
+      setCurrentUser(updatedUser);
+      localStorage.setItem("authUser", JSON.stringify(updatedUser));
+    };
     window.addEventListener("auth:expired", handleAuthExpired);
+    window.addEventListener("auth:user-updated", handleUserUpdated);
     return () => {
       window.removeEventListener("auth:expired", handleAuthExpired);
+      window.removeEventListener("auth:user-updated", handleUserUpdated);
     };
   }, [navigate]);
 
@@ -105,6 +115,7 @@ function AuthenticatedLayout() {
       onLogout={() => {
         localStorage.removeItem("authToken");
         localStorage.removeItem("authUser");
+        setCurrentUser(null);
         navigate("/login", { replace: true });
       }}
     />
@@ -118,6 +129,7 @@ export default function App() {
       <Route element={<RequireAuth />}>
         <Route element={<AuthenticatedLayout />}>
           <Route path="/" element={<DashboardPage />} />
+          <Route path="/profile" element={<MyProfilePage />} />
           <Route path="/categories" element={<CategoriesPage />} />
           <Route path="/products" element={<ProductsPage />} />
           <Route path="/products/:id" element={<ProductDetailsPage />} />

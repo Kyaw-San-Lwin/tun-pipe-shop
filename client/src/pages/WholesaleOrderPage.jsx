@@ -319,6 +319,7 @@ export default function WholesaleOrderPage() {
                     <Button
                       variant="secondary"
                       size="sm"
+                      className="h-11"
                       disabled={!selectedProductId || !quantityInput || quantityInput <= 0}
                       onClick={() => addLine(selectedProductId, parseInt(quantityInput, 10) || 1)}
                     >

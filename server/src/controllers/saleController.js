@@ -1,5 +1,5 @@
 import pool from "../config/db.js";
-import { addStock, deductStock } from "../services/stockService.js";
+import { addStock, deductStock, resolveInventoryQuantity } from "../services/stockService.js";
 import { getOutstandingBalance } from "../services/customerAccountService.js";
 import { hashLogicalRequest, isValidIdempotencyKey } from "../utils/idempotency.js";
 
@@ -419,14 +419,23 @@ export async function createSale(req, res, next) {
       const unitPrice = Number(item.unitPrice);
       const subtotal = quantity * unitPrice;
       const actualLength = item.actualLength ? Number(item.actualLength) : null;
+      const stockSnapshot = await resolveInventoryQuantity(connection, {
+        productId, productUnitId, quantity,
+      });
 
       await connection.execute(
-        `INSERT INTO sale_item (saleId, productId, productUnitId, quantity, unitPrice, subtotal, actualLength)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sale_item
+          (saleId, productId, productUnitId, inventoryUnitId, inventoryUnitsPerUnit, inventoryTrackingStatus, inventoryQuantity,
+           quantity, unitPrice, subtotal, actualLength)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           saleId,
           productId,
           productUnitId,
+          stockSnapshot.inventoryUnitId,
+          stockSnapshot.inventoryUnitsPerUnit,
+          stockSnapshot.trackingStatus,
+          stockSnapshot.inventoryQuantity,
           quantity,
           unitPrice,
           subtotal,
@@ -443,6 +452,11 @@ export async function createSale(req, res, next) {
           reason: `Sale #${saleId}`,
           createdBy: req.user.userId,
           allowDecimal: saleType === "Retail",
+          allowUntracked: true,
+          inventoryUnitId: stockSnapshot.inventoryUnitId,
+          inventoryUnitsPerUnit: stockSnapshot.inventoryUnitsPerUnit,
+          inventoryQuantity: stockSnapshot.inventoryQuantity,
+          inventoryTrackingStatus: stockSnapshot.trackingStatus,
         });
       }
     }

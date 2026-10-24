@@ -40,6 +40,20 @@ async function findPricingRule(id, connection = pool) {
   return rules[0];
 }
 
+async function findDuplicatePricingRule(connection, data, customerId, excludeRuleId = null) {
+  const exclusion = excludeRuleId === null ? "" : "AND pricingRuleId <> ?";
+  const values = [data.productId, Number(data.productUnitId), data.pricingMethod, customerId];
+  if (excludeRuleId !== null) values.push(excludeRuleId);
+  const [rules] = await connection.execute(
+    `SELECT pricingRuleId FROM pricing_rule
+     WHERE productId = ? AND productUnitId = ? AND pricingMethod = ? AND customerId <=> ?
+     ${exclusion}
+     LIMIT 1`,
+    values,
+  );
+  return rules[0];
+}
+
 function validatePrice(data) {
   const fixedPrice = Number(data.fixedPrice);
   const markupValue = Number(data.markupValue);
@@ -111,6 +125,18 @@ export async function createPricingRule(req, res, next) {
     const customerId = data.customerId ? Number(data.customerId) : null;
 
     await connection.beginTransaction();
+    const [units] = await connection.execute(
+      "SELECT productUnitId FROM product_unit WHERE productUnitId = ? AND productId = ? AND isSalesUnit = 1 AND status = 'Active' FOR UPDATE",
+      [Number(data.productUnitId), data.productId],
+    );
+    if (!units.length) {
+      await connection.rollback();
+      return res.status(400).json({ message: "The selected sales unit is not active for this product." });
+    }
+    if (await findDuplicatePricingRule(connection, data, customerId)) {
+      await connection.rollback();
+      return res.status(409).json({ message: "A pricing rule already exists for this sales unit, method, and customer." });
+    }
     const [result] = await connection.execute(
       `INSERT INTO pricing_rule (productId, productUnitId, customerId, pricingMethod, fixedPrice, markupValue, status)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -121,6 +147,9 @@ export async function createPricingRule(req, res, next) {
     return res.status(201).json({ pricingRule });
   } catch (error) {
     await connection.rollback();
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({ message: "A pricing rule already exists for this sales unit and customer." });
+    }
     return next(error);
   } finally {
     connection.release();
@@ -151,6 +180,18 @@ export async function updatePricingRule(req, res, next) {
     const customerId = data.customerId ? Number(data.customerId) : null;
 
     await connection.beginTransaction();
+    const [units] = await connection.execute(
+      "SELECT productUnitId FROM product_unit WHERE productUnitId = ? AND productId = ? AND isSalesUnit = 1 AND status = 'Active' FOR UPDATE",
+      [Number(data.productUnitId), data.productId],
+    );
+    if (!units.length) {
+      await connection.rollback();
+      return res.status(400).json({ message: "The selected sales unit is not active for this product." });
+    }
+    if (await findDuplicatePricingRule(connection, data, customerId, Number(req.params.id))) {
+      await connection.rollback();
+      return res.status(409).json({ message: "A pricing rule already exists for this sales unit, method, and customer." });
+    }
     await connection.execute(
       `UPDATE pricing_rule SET productUnitId = ?, customerId = ?, pricingMethod = ?, fixedPrice = ?, markupValue = ?, status = ?
        WHERE pricingRuleId = ?`,
@@ -161,9 +202,29 @@ export async function updatePricingRule(req, res, next) {
     return res.json({ pricingRule });
   } catch (error) {
     await connection.rollback();
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({ message: "A pricing rule already exists for this sales unit and customer." });
+    }
     return next(error);
   } finally {
     connection.release();
+  }
+}
+
+export async function deletePricingRule(req, res, next) {
+  try {
+    const pricingRuleId = Number(req.params.id);
+    if (!Number.isInteger(pricingRuleId) || pricingRuleId <= 0) {
+      return res.status(400).json({ message: "Invalid pricing rule identifier." });
+    }
+    const [result] = await pool.execute(
+      "DELETE FROM pricing_rule WHERE pricingRuleId = ?",
+      [pricingRuleId],
+    );
+    if (!result.affectedRows) return res.status(404).json({ message: "Pricing rule not found." });
+    return res.json({ message: "Pricing rule deleted." });
+  } catch (error) {
+    return next(error);
   }
 }
 

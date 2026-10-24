@@ -16,6 +16,8 @@ async function testDatabaseAvailable() {
       password: process.env.DB_PASSWORD || "",
       database: TEST_DB_NAME,
     });
+    const [[identity]] = await connection.query("SELECT DATABASE() AS selectedDatabase");
+    if (identity.selectedDatabase !== TEST_DB_NAME) throw new Error("Connected to an unexpected database.");
     await connection.end();
     return true;
   } catch {
@@ -42,14 +44,18 @@ if (!databaseAvailable) {
     async function resetDatabase() {
       const connection = await pool.getConnection();
       const tables = [
-        "sales_return_idempotency", "payment_idempotency", "receipt_allocation", "checkout_idempotency", "payment_allocation", "material_issue_item", "material_issue", "goods_receipt",
-        "external_procurement", "delivery", "sales_return_item", "sales_return", "payment",
+        "sales_return_idempotency", "material_issue_payment_allocation", "material_issue_transaction", "goods_receipt_idempotency", "payment_idempotency", "receipt_allocation", "checkout_idempotency", "payment_allocation", "material_issue_item", "material_issue", "goods_receipt",
+        "external_procurement", "delivery_idempotency", "delivery_item", "delivery", "sales_return_item", "sales_return", "payment",
         "sale_fulfilment_allocation", "sale_item", "sale", "inventory_movement", "inventory",
         "supplier", "customer", "warehouse", "pricing_rule", "product_unit", "product", "category", "user",
       ];
       try {
+        const [[identity]] = await connection.query("SELECT DATABASE() AS selectedDatabase");
+        if (identity.selectedDatabase !== TEST_DB_NAME) throw new Error("Refusing test cleanup outside tun_pipe_shop_test.");
         await connection.query("DROP TRIGGER IF EXISTS fail_transfer_destination_update");
         await connection.query("DROP TRIGGER IF EXISTS fail_receipt_allocation_insert");
+        await connection.query("DROP TRIGGER IF EXISTS fail_goods_receipt_insert");
+        await connection.query("DROP TRIGGER IF EXISTS fail_delivery_item_insert");
         await connection.query("DROP TRIGGER IF EXISTS fail_payment_allocation_insert");
         await connection.query("SET FOREIGN_KEY_CHECKS = 0");
         for (const table of tables) await connection.query(`TRUNCATE TABLE \`${table}\``);
@@ -89,7 +95,7 @@ if (!databaseAvailable) {
       );
       await pool.execute("INSERT INTO category (categoryName, status) VALUES ('Pipes', 'Active')");
       await pool.execute("INSERT INTO product (categoryId, productName, status, updatedBy) VALUES (1, 'Test Pipe', 'Active', 1)");
-      await pool.execute("INSERT INTO product_unit (productId, unitName, unitType, conversionType, isSalesUnit, status) VALUES (1, 'Piece', 'Count', 'Variable', TRUE, 'Active')");
+      await pool.execute("INSERT INTO product_unit (productId, unitName, unitType, conversionType, isSalesUnit, isPurchaseUnit, status) VALUES (1, 'Piece', 'Count', 'Variable', TRUE, TRUE, 'Active')");
       if (secondProduct) {
         await pool.execute("INSERT INTO product (categoryId, productName, status, updatedBy) VALUES (1, 'Second Pipe', 'Active', 1)");
         await pool.execute("INSERT INTO product_unit (productId, unitName, unitType, conversionType, isSalesUnit, status) VALUES (2, 'Piece', 'Count', 'Variable', TRUE, 'Active')");
@@ -132,6 +138,233 @@ if (!databaseAvailable) {
         body: JSON.stringify(body),
       });
     }
+
+    async function requestJson(path, token, method, body) {
+      return fetch(`${baseUrl}${path}`, {
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+    }
+
+    const receiptPayload = {
+      supplierId: 1, productId: 1, productUnitId: 1, quantity: 5, unitCost: 10,
+    };
+
+    async function createReceipt(payload = receiptPayload, key = "goods-receipt-create-01") {
+      return postJson("/api/goods-receipts", ownerToken(), payload, key);
+    }
+
+    it("creates goods receipt once and replays the original response after a lost client response", async () => {
+      await createTransactionFixture();
+      await pool.execute("INSERT INTO supplier (supplierName, status) VALUES ('Test Supplier', 'Active')");
+      const first = await createReceipt();
+      const original = await first.json();
+      assert.strictEqual(first.status, 201);
+      const replay = await createReceipt();
+      assert.strictEqual(replay.status, 201);
+      assert.strictEqual(replay.headers.get("Idempotency-Replayed"), "true");
+      assert.deepStrictEqual(await replay.json(), original);
+      const [[state]] = await pool.execute("SELECT (SELECT COUNT(*) FROM goods_receipt) AS receipts, (SELECT COUNT(*) FROM goods_receipt_idempotency) AS requests");
+      assert.deepStrictEqual([Number(state.receipts), Number(state.requests)], [1, 1]);
+    });
+
+    it("rejects a goods receipt idempotency key reused with a changed payload", async () => {
+      await createTransactionFixture();
+      await pool.execute("INSERT INTO supplier (supplierName, status) VALUES ('Test Supplier', 'Active')");
+      assert.strictEqual((await createReceipt()).status, 201);
+      const conflict = await createReceipt({ ...receiptPayload, quantity: 6 });
+      assert.strictEqual(conflict.status, 409);
+      assert.match((await conflict.json()).message, /different goods receipt request/i);
+      const [[count]] = await pool.execute("SELECT COUNT(*) AS count FROM goods_receipt");
+      assert.strictEqual(Number(count.count), 1);
+    });
+
+    it("serializes concurrent goods receipt requests with the same key", async () => {
+      await createTransactionFixture();
+      await pool.execute("INSERT INTO supplier (supplierName, status) VALUES ('Test Supplier', 'Active')");
+      const responses = await Promise.all([createReceipt(), createReceipt()]);
+      assert.deepStrictEqual(responses.map((response) => response.status), [201, 201]);
+      const bodies = await Promise.all(responses.map((response) => response.json()));
+      assert.strictEqual(bodies[0].receipt.receiptId, bodies[1].receipt.receiptId);
+      const [[state]] = await pool.execute("SELECT (SELECT COUNT(*) FROM goods_receipt) AS receipts, (SELECT COUNT(*) FROM goods_receipt_idempotency) AS requests");
+      assert.deepStrictEqual([Number(state.receipts), Number(state.requests)], [1, 1]);
+    });
+
+    it("rolls back the idempotency claim on receipt insert failure and allows retry with the same key", async () => {
+      await createTransactionFixture();
+      await pool.execute("INSERT INTO supplier (supplierName, status) VALUES ('Test Supplier', 'Active')");
+      await pool.query(`CREATE TRIGGER fail_goods_receipt_insert
+        BEFORE INSERT ON goods_receipt FOR EACH ROW
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'simulated receipt insert failure'`);
+      let failed;
+      try {
+        failed = await createReceipt();
+      } finally {
+        await pool.query("DROP TRIGGER IF EXISTS fail_goods_receipt_insert");
+      }
+      assert.strictEqual(failed.status, 500);
+      const [[rolledBack]] = await pool.execute("SELECT (SELECT COUNT(*) FROM goods_receipt) AS receipts, (SELECT COUNT(*) FROM goods_receipt_idempotency) AS requests");
+      assert.deepStrictEqual([Number(rolledBack.receipts), Number(rolledBack.requests)], [0, 0]);
+      const retry = await createReceipt();
+      assert.strictEqual(retry.status, 201);
+    });
+
+    it("allows allocation after idempotent goods receipt creation and keeps legacy receipts readable", async () => {
+      await createTransactionFixture({ quantities: [0] });
+      await pool.execute("INSERT INTO supplier (supplierName, status) VALUES ('Test Supplier', 'Active')");
+      const legacy = await pool.execute("INSERT INTO goods_receipt (supplierId, productId, productUnitId, quantity, unitCost, receivedDate, status, receivedBy) VALUES (1, 1, 1, 2, 10, '2026-10-01 10:00:00', 'Received', 1)");
+      const response = await createReceipt({ ...receiptPayload, quantity: 5 }, "goods-receipt-create-02");
+      assert.strictEqual(response.status, 201);
+      const created = (await response.json()).receipt;
+      const allocation = await postJson(`/api/goods-receipts/${created.receiptId}/allocate`, ownerToken(), {
+        productId: 1, quantity: 2, destinationType: "Warehouse", warehouseId: 1,
+      }, "receipt-after-create-01");
+      assert.strictEqual(allocation.status, 201);
+      const readLegacy = await fetch(`${baseUrl}/api/goods-receipts/${legacy[0].insertId}`, { headers: { Authorization: `Bearer ${ownerToken()}` } });
+      assert.strictEqual(readLegacy.status, 200);
+      const [[legacyKey]] = await pool.execute("SELECT COUNT(*) AS count FROM goods_receipt_idempotency WHERE receiptId = ?", [legacy[0].insertId]);
+      assert.strictEqual(Number(legacyKey.count), 0);
+    });
+
+    async function createDeliveryOrder({ mixedUnits = false, pieceQuantity = 5, boxQuantity = 2 } = {}) {
+      await createTransactionFixture({ quantities: [0] });
+      let boxUnitId = null;
+      if (mixedUnits) {
+        const [box] = await pool.execute("INSERT INTO product_unit (productId, unitName, unitType, conversionType, isSalesUnit, status) VALUES (1, 'Box', 'Pack', 'Variable', TRUE, 'Active')");
+        boxUnitId = box.insertId;
+      }
+      const [sale] = await pool.execute(
+        "INSERT INTO sale (userId, customerId, saleType, saleDate, totalAmount, status) VALUES (1, 1, 'Wholesale', '2026-10-03 10:00:00', 100, 'Completed')",
+      );
+      const [piece] = await pool.execute(
+        "INSERT INTO sale_item (saleId, productId, productUnitId, quantity, unitPrice, subtotal) VALUES (?, 1, 1, ?, 10, 50)",
+        [sale.insertId, pieceQuantity],
+      );
+      let boxSaleItemId = null;
+      if (mixedUnits) {
+        const [box] = await pool.execute(
+          "INSERT INTO sale_item (saleId, productId, productUnitId, quantity, unitPrice, subtotal) VALUES (?, 1, ?, ?, 25, 50)",
+          [sale.insertId, boxUnitId, boxQuantity],
+        );
+        boxSaleItemId = box.insertId;
+      }
+      return { saleId: sale.insertId, pieceSaleItemId: piece.insertId, boxSaleItemId };
+    }
+
+    function deliveryPayload(order, items, extra = {}) {
+      return {
+        saleId: order.saleId,
+        deliveryAddress: "Test delivery address",
+        items,
+        ...extra,
+      };
+    }
+
+    it("stores mixed-unit delivery quantities against their sale lines with ordered snapshots", async () => {
+      const order = await createDeliveryOrder({ mixedUnits: true });
+      const response = await postJson("/api/deliveries", ownerToken(), deliveryPayload(order, [
+        { saleItemId: order.pieceSaleItemId, quantity: 1.5 },
+        { saleItemId: order.boxSaleItemId, quantity: 0.5 },
+      ], { status: "Delivered", deliverBy: "2026-10-03T12:30" }), "delivery-mixed-unit-01");
+      assert.strictEqual(response.status, 201);
+      const body = await response.json();
+      assert.deepStrictEqual(body.delivery.lineItems.map((item) => [item.saleItemId, item.unit, Number(item.orderedQuantity), Number(item.quantity)]), [
+        [order.pieceSaleItemId, "Piece", 5, 1.5], [order.boxSaleItemId, "Box", 2, 0.5],
+      ]);
+      assert.strictEqual(Number(body.delivery.deliveredQuantity), 2);
+      assert.ok(body.delivery.deliverBy);
+    });
+
+    it("supports partial multi-shipment delivery and calculates line remaining quantities", async () => {
+      const order = await createDeliveryOrder({ mixedUnits: true });
+      const first = await postJson("/api/deliveries", ownerToken(), deliveryPayload(order, [
+        { saleItemId: order.pieceSaleItemId, quantity: 2 },
+        { saleItemId: order.boxSaleItemId, quantity: 1 },
+      ]), "delivery-partial-ship-01");
+      assert.strictEqual(first.status, 201);
+      const second = await postJson("/api/deliveries", ownerToken(), deliveryPayload(order, [
+        { saleItemId: order.pieceSaleItemId, quantity: 3 },
+        { saleItemId: order.boxSaleItemId, quantity: 1 },
+      ], { status: "Delivered" }), "delivery-partial-ship-02");
+      assert.strictEqual(second.status, 201);
+      const tooMany = await postJson("/api/deliveries", ownerToken(), deliveryPayload(order, [
+        { saleItemId: order.pieceSaleItemId, quantity: 0.001 },
+      ]), "delivery-partial-ship-03");
+      assert.strictEqual(tooMany.status, 409);
+      const summary = await (await fetch(`${baseUrl}/api/deliveries/sales/${order.saleId}/lines`, { headers: { Authorization: `Bearer ${ownerToken()}` } })).json();
+      assert.deepStrictEqual(summary.lines.map((line) => [line.unit, Number(line.orderedQuantity), Number(line.deliveredQuantity), Number(line.reservedQuantity), Number(line.remainingQuantity)]), [
+        ["Piece", 5, 3, 5, 0], ["Box", 2, 1, 2, 0],
+      ]);
+      assert.strictEqual(summary.deliveryStatus, "Partially Delivered");
+    });
+
+    it("prevents concurrent shipments from over-reserving a sale line", async () => {
+      const order = await createDeliveryOrder({ pieceQuantity: 5 });
+      const responses = await Promise.all([
+        postJson("/api/deliveries", ownerToken(), deliveryPayload(order, [{ saleItemId: order.pieceSaleItemId, quantity: 4 }]), "delivery-race-0001"),
+        postJson("/api/deliveries", ownerToken(), deliveryPayload(order, [{ saleItemId: order.pieceSaleItemId, quantity: 4 }]), "delivery-race-0002"),
+      ]);
+      assert.deepStrictEqual(responses.map((response) => response.status).sort(), [201, 409]);
+      const [[state]] = await pool.execute("SELECT COUNT(DISTINCT d.deliveryId) AS deliveries, SUM(di.quantity) AS reserved FROM delivery_item di JOIN delivery d ON d.deliveryId = di.deliveryId WHERE di.saleId = ?", [order.saleId]);
+      assert.deepStrictEqual([Number(state.deliveries), Number(state.reserved)], [1, 4]);
+    });
+
+    it("replays duplicate delivery requests and rejects changed payloads under the same key", async () => {
+      const order = await createDeliveryOrder();
+      const payload = deliveryPayload(order, [{ saleItemId: order.pieceSaleItemId, quantity: 2 }]);
+      const responses = await Promise.all([
+        postJson("/api/deliveries", ownerToken(), payload, "delivery-replay-0001"),
+        postJson("/api/deliveries", ownerToken(), payload, "delivery-replay-0001"),
+      ]);
+      assert.deepStrictEqual(responses.map((response) => response.status), [201, 201]);
+      const bodies = await Promise.all(responses.map((response) => response.json()));
+      assert.strictEqual(bodies[0].delivery.deliveryId, bodies[1].delivery.deliveryId);
+      assert.ok(responses.some((response) => response.headers.get("Idempotency-Replayed") === "true"));
+      const conflict = await postJson("/api/deliveries", ownerToken(), deliveryPayload(order, [{ saleItemId: order.pieceSaleItemId, quantity: 3 }]), "delivery-replay-0001");
+      assert.strictEqual(conflict.status, 409);
+      const [[counts]] = await pool.execute("SELECT (SELECT COUNT(*) FROM delivery WHERE saleId = ?) AS deliveries, (SELECT COUNT(*) FROM delivery_idempotency WHERE saleId = ?) AS requests", [order.saleId, order.saleId]);
+      assert.deepStrictEqual([Number(counts.deliveries), Number(counts.requests)], [1, 1]);
+    });
+
+    it("keeps legacy aggregate deliveries unallocated and blocks unsafe line-level delivery", async () => {
+      const order = await createDeliveryOrder({ mixedUnits: true });
+      const [legacy] = await pool.execute("INSERT INTO delivery (saleId, deliveryDate, deliveryAddress, deliveredQuantity, status) VALUES (?, '2025-02-02 10:00:00', 'Old address', 3, 'Delivered')", [order.saleId]);
+      const summary = await (await fetch(`${baseUrl}/api/deliveries/sales/${order.saleId}/lines`, { headers: { Authorization: `Bearer ${ownerToken()}` } })).json();
+      assert.strictEqual(summary.legacyUnallocatedQuantity, 3);
+      assert.strictEqual(summary.legacyDeliveryCount, 1);
+      const read = await fetch(`${baseUrl}/api/deliveries/${legacy.insertId}`, { headers: { Authorization: `Bearer ${ownerToken()}` } });
+      const legacyView = (await read.json()).delivery;
+      assert.strictEqual(legacyView.legacyUnallocated, true);
+      assert.deepStrictEqual(legacyView.lineItems, []);
+      const blocked = await postJson("/api/deliveries", ownerToken(), deliveryPayload(order, [{ saleItemId: order.pieceSaleItemId, quantity: 1 }]), "delivery-legacy-block-01");
+      assert.strictEqual(blocked.status, 409);
+      const [[preserved]] = await pool.execute("SELECT deliveredQuantity, status FROM delivery WHERE deliveryId = ?", [legacy.insertId]);
+      assert.deepStrictEqual([Number(preserved.deliveredQuantity), preserved.status], [3, "Delivered"]);
+      const [[lineCount]] = await pool.execute("SELECT COUNT(*) AS count FROM delivery_item WHERE saleId = ?", [order.saleId]);
+      assert.strictEqual(Number(lineCount.count), 0);
+    });
+
+    it("rolls back delivery header, lines, and idempotency claim on a line insert failure", async () => {
+      const order = await createDeliveryOrder();
+      await pool.query(`CREATE TRIGGER fail_delivery_item_insert
+        BEFORE INSERT ON delivery_item FOR EACH ROW
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'simulated delivery item failure'`);
+      let failed;
+      try {
+        failed = await postJson("/api/deliveries", ownerToken(), deliveryPayload(order, [{ saleItemId: order.pieceSaleItemId, quantity: 2 }]), "delivery-rollback-01");
+      } finally {
+        await pool.query("DROP TRIGGER IF EXISTS fail_delivery_item_insert");
+      }
+      assert.strictEqual(failed.status, 500);
+      const [[state]] = await pool.execute("SELECT (SELECT COUNT(*) FROM delivery WHERE saleId = ?) AS deliveries, (SELECT COUNT(*) FROM delivery_item WHERE saleId = ?) AS items, (SELECT COUNT(*) FROM delivery_idempotency WHERE saleId = ?) AS requests", [order.saleId, order.saleId, order.saleId]);
+      assert.deepStrictEqual([Number(state.deliveries), Number(state.items), Number(state.requests)], [0, 0, 0]);
+      const retry = await postJson("/api/deliveries", ownerToken(), deliveryPayload(order, [{ saleItemId: order.pieceSaleItemId, quantity: 2 }]), "delivery-rollback-01");
+      assert.strictEqual(retry.status, 201);
+    });
 
     async function postFulfilment(saleId, token, body) {
       return fetch(`${baseUrl}/api/sales/${saleId}/fulfilment/items`, {
@@ -213,6 +446,63 @@ if (!databaseAvailable) {
     it("requires authorization for product search", async () => {
       const response = await getProducts(null, "?search=Pipe&page=1&pageSize=25");
       assert.strictEqual(response.status, 401);
+    });
+
+    it("rejects duplicate product units on create and update", async () => {
+      await createTransactionFixture({ quantities: [10] });
+      const createResponse = await postJson("/api/products/1/units", ownerToken(), {
+        unitName: " Piece ",
+        unitType: "Count",
+        conversionType: "Variable",
+        isSalesUnit: true,
+      });
+      assert.strictEqual(createResponse.status, 409);
+      assert.match((await createResponse.json()).message, /already has a unit/i);
+
+      const [secondUnit] = await pool.execute(
+        "INSERT INTO product_unit (productId, unitName, unitType, conversionType, isSalesUnit, status) VALUES (1, 'Box', 'Pack', 'Variable', TRUE, 'Active')",
+      );
+      const updateResponse = await requestJson(`/api/products/units/${secondUnit.insertId}`, ownerToken(), "PUT", {
+        unitName: "Piece",
+        unitType: "Count",
+        conversionType: "Variable",
+        isSalesUnit: true,
+      });
+      assert.strictEqual(updateResponse.status, 409);
+      assert.match((await updateResponse.json()).message, /already has a unit/i);
+      const [[storedUnit]] = await pool.execute("SELECT unitName FROM product_unit WHERE productUnitId = ?", [secondUnit.insertId]);
+      assert.strictEqual(storedUnit.unitName, "Box");
+    });
+
+    it("rejects duplicate pricing rules on create and update", async () => {
+      await createTransactionFixture({ quantities: [10] });
+      await pool.execute(
+        "INSERT INTO pricing_rule (productId, productUnitId, customerId, pricingMethod, fixedPrice, status) VALUES (1, 1, NULL, 'Fixed', 10, 'Active')",
+      );
+      const createResponse = await postJson("/api/products/1/pricing", ownerToken(), {
+        productUnitId: 1,
+        pricingMethod: "Fixed",
+        fixedPrice: 12,
+      });
+      assert.strictEqual(createResponse.status, 409);
+      assert.match((await createResponse.json()).message, /pricing rule already exists/i);
+
+      const [secondUnit] = await pool.execute(
+        "INSERT INTO product_unit (productId, unitName, unitType, conversionType, isSalesUnit, status) VALUES (1, 'Box', 'Pack', 'Variable', TRUE, 'Active')",
+      );
+      const [secondRule] = await pool.execute(
+        "INSERT INTO pricing_rule (productId, productUnitId, customerId, pricingMethod, fixedPrice, status) VALUES (1, ?, NULL, 'Fixed', 20, 'Active')",
+        [secondUnit.insertId],
+      );
+      const updateResponse = await requestJson(`/api/pricing-rules/${secondRule.insertId}`, ownerToken(), "PUT", {
+        productUnitId: 1,
+        pricingMethod: "Fixed",
+        fixedPrice: 20,
+      });
+      assert.strictEqual(updateResponse.status, 409);
+      assert.match((await updateResponse.json()).message, /pricing rule already exists/i);
+      const [[storedRule]] = await pool.execute("SELECT productUnitId FROM pricing_rule WHERE pricingRuleId = ?", [secondRule.insertId]);
+      assert.strictEqual(Number(storedRule.productUnitId), Number(secondUnit.insertId));
     });
 
     it("rejects manipulated staff prices and caps owner discounts at the merchandise subtotal", async () => {
@@ -498,6 +788,27 @@ if (!databaseAvailable) {
       assert.deepStrictEqual([Number(state.receipts), Number(state.procurements)], [0, 0]);
     });
 
+    it("keeps forecast history and model comparisons separated by product unit", async () => {
+      await createTransactionFixture();
+      await pool.execute("INSERT INTO product_unit (productId, unitName, unitType, conversionType, isSalesUnit, status) VALUES (1, 'Box', 'Pack', 'Variable', TRUE, 'Active')");
+      const [firstSale] = await pool.execute("INSERT INTO sale (userId, customerId, saleType, saleDate, totalAmount, status) VALUES (1, 1, 'Wholesale', '2026-01-04 10:00:00', 80, 'Completed')");
+      await pool.execute("INSERT INTO sale_item (saleId, productId, productUnitId, quantity, unitPrice, subtotal) VALUES (?, 1, 1, 2, 10, 20), (?, 1, 2, 6, 10, 60)", [firstSale.insertId, firstSale.insertId]);
+      const [secondSale] = await pool.execute("INSERT INTO sale (userId, customerId, saleType, saleDate, totalAmount, status) VALUES (1, 1, 'Wholesale', '2026-02-04 10:00:00', 30, 'Completed')");
+      await pool.execute("INSERT INTO sale_item (saleId, productId, productUnitId, quantity, unitPrice, subtotal) VALUES (?, 1, 1, 3, 10, 30)", [secondSale.insertId]);
+
+      const products = await fetch(`${baseUrl}/api/forecast/products`, { headers: { Authorization: `Bearer ${ownerToken()}` } });
+      const forecastProduct = (await products.json()).products.find((product) => product.productId === 1);
+      assert.deepStrictEqual(forecastProduct.units.map((unit) => [unit.unit, Number(unit.totalQuantity)]), [["Piece", 5], ["Box", 6]]);
+
+      const boxHistory = await fetch(`${baseUrl}/api/forecast/products/1?productUnitId=2`, { headers: { Authorization: `Bearer ${ownerToken()}` } });
+      const boxData = await boxHistory.json();
+      assert.strictEqual(boxHistory.status, 200);
+      assert.strictEqual(boxData.product.unit, "Box");
+      assert.deepStrictEqual(boxData.historicalData.map((row) => [row.month, Number(row.quantity), row.unit]), [["2026-01", 6, "Box"]]);
+      const missingUnit = await fetch(`${baseUrl}/api/forecast/products/1`, { headers: { Authorization: `Bearer ${ownerToken()}` } });
+      assert.strictEqual(missingUnit.status, 400);
+    });
+
     it("paginates sales while keeping filtered totals and chart aggregates across the full range", async () => {
       await createTransactionFixture();
       await pool.execute(
@@ -605,6 +916,144 @@ if (!databaseAvailable) {
       assert.deepStrictEqual(outOfRangeData.products, []);
       assert.strictEqual(outOfRangeData.pagination.currentPage, 3);
       assert.strictEqual(outOfRangeData.pagination.totalPages, 1);
+    });
+
+    async function createMaterialIssueFixture() {
+      await createTransactionFixture({ quantities: [5, 10, 0] });
+      await pool.execute(
+        "INSERT INTO pricing_rule (productId, productUnitId, pricingMethod, fixedPrice, status) VALUES (1, 1, 'WholesaleFixed', 10, 'Active')",
+      );
+    }
+
+    async function createMaterialIssue() {
+      return postJson("/api/material-issues", ownerToken(), {
+        customerId: 1,
+        items: [{ productId: 1, productUnitId: 1, warehouseId: 1, issuedQuantity: 3, unitPrice: 10 }],
+      }, "material-create-001");
+    }
+
+    it("records warehouse-specific material issue, collection, return, and partial payment balances atomically", async () => {
+      await createMaterialIssueFixture();
+      const unauthorized = await fetch(`${baseUrl}/api/material-issues`);
+      assert.strictEqual(unauthorized.status, 401);
+      const invalidLine = await postJson("/api/material-issues", ownerToken(), {
+        customerId: 1, items: [{ productId: 1, productUnitId: 1, issuedQuantity: 3 }],
+      }, "material-invalid-01");
+      assert.strictEqual(invalidLine.status, 400);
+      const created = await createMaterialIssue();
+      assert.strictEqual(created.status, 201);
+      const issue = (await created.json()).issue;
+      const createReplay = await createMaterialIssue();
+      assert.strictEqual(createReplay.status, 201);
+      assert.strictEqual(createReplay.headers.get("Idempotency-Replayed"), "true");
+      const [[issueCount]] = await pool.execute("SELECT COUNT(*) AS count FROM material_issue");
+      assert.strictEqual(Number(issueCount.count), 1);
+      assert.strictEqual(issue.status, "Pending");
+      assert.strictEqual(Number(issue.items[0].unitPrice), 10);
+      assert.strictEqual(Number(issue.items[0].warehouseId), 1);
+
+      const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}` },
+        body: JSON.stringify({ status: "Issued" }),
+      });
+      assert.strictEqual(confirmed.status, 200);
+      const repeatConfirm = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}` },
+        body: JSON.stringify({ status: "Issued" }),
+      });
+      assert.strictEqual(repeatConfirm.status, 409);
+
+      const collectBody = { quantity: 2, warehouseId: 2 };
+      const collectPath = `/api/material-issues/${issue.issueId}/items/${issue.items[0].itemId}/collections`;
+      const collectionReplies = await Promise.all([
+        postJson(collectPath, ownerToken(), collectBody, "material-collect-01"),
+        postJson(collectPath, ownerToken(), collectBody, "material-collect-01"),
+      ]);
+      assert.deepStrictEqual(collectionReplies.map((response) => response.status), [200, 200]);
+      const conflictingCollection = await postJson(collectPath, ownerToken(), { ...collectBody, quantity: 1 }, "material-collect-01");
+      assert.strictEqual(conflictingCollection.status, 409);
+
+      const returnPath = `/api/material-issues/${issue.issueId}/items/${issue.items[0].itemId}/returns`;
+      const returned = await postJson(returnPath, ownerToken(), { quantity: 1, warehouseId: 3 }, "material-return-01");
+      assert.strictEqual(returned.status, 200);
+      const payment = await postJson(`/api/material-issues/${issue.issueId}/payments`, ownerToken(),
+        { amount: 15, paymentMethod: "Cash" }, "material-payment-01");
+      assert.strictEqual(payment.status, 201);
+      const paymentReplay = await postJson(`/api/material-issues/${issue.issueId}/payments`, ownerToken(),
+        { amount: 15, paymentMethod: "Cash" }, "material-payment-01");
+      assert.strictEqual(paymentReplay.status, 201);
+      assert.strictEqual(paymentReplay.headers.get("Idempotency-Replayed"), "true");
+
+      const overReturn = await postJson(returnPath, ownerToken(), { quantity: 20, warehouseId: 3 }, "material-return-over-1");
+      assert.strictEqual(overReturn.status, 400);
+      const details = await (await fetch(`${baseUrl}/api/material-issues/${issue.issueId}`, { headers: { Authorization: `Bearer ${ownerToken()}` } })).json();
+      assert.strictEqual(Number(details.issue.outstandingQuantity), 4);
+      assert.strictEqual(Number(details.issue.balance), 25);
+      assert.strictEqual(details.issue.status, "Partially Returned");
+
+      const [inventory] = await pool.execute("SELECT warehouseId, quantity FROM inventory WHERE productId = 1 AND productUnitId = 1 ORDER BY warehouseId");
+      assert.deepStrictEqual(inventory.map((row) => Number(row.quantity)), [2, 8, 1]);
+      const [movements] = await pool.execute("SELECT warehouseId, movementType, quantityDelta FROM inventory_movement ORDER BY movementId");
+      assert.deepStrictEqual(movements.map((row) => [Number(row.warehouseId), row.movementType, Number(row.quantityDelta)]), [
+        [1, "Adjustment", -3], [2, "Adjustment", -2], [3, "Return", 1],
+      ]);
+    });
+
+    it("rolls back material issue stock when ledger recording fails", async () => {
+      await createMaterialIssueFixture();
+      const issue = (await (await createMaterialIssue()).json()).issue;
+      await pool.query(`CREATE TRIGGER fail_material_issue_ledger
+        BEFORE INSERT ON material_issue_transaction FOR EACH ROW
+        BEGIN
+          IF NEW.transactionType = 'Issue' THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'simulated material issue ledger failure';
+          END IF;
+        END`);
+      let response;
+      try {
+        response = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+          method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}` },
+          body: JSON.stringify({ status: "Issued" }),
+        });
+      } finally {
+        await pool.query("DROP TRIGGER IF EXISTS fail_material_issue_ledger");
+      }
+      assert.strictEqual(response.status, 500);
+      const [[state]] = await pool.execute(
+        `SELECT mi.status, i.quantity,
+                (SELECT COUNT(*) FROM inventory_movement) AS movements,
+                (SELECT COUNT(*) FROM material_issue_transaction) AS ledger
+           FROM material_issue mi JOIN inventory i ON i.productId = 1 AND i.productUnitId = 1 AND i.warehouseId = 1
+          WHERE mi.issueId = ?`, [issue.issueId],
+      );
+      assert.deepStrictEqual([state.status, Number(state.quantity), Number(state.movements), Number(state.ledger)], ["Pending", 5, 0, 0]);
+    });
+
+    it("preserves concurrent returns from separate issues into the same warehouse", async () => {
+      await createMaterialIssueFixture();
+      async function issueOne(key) {
+        const response = await postJson("/api/material-issues", ownerToken(), {
+          customerId: 1, items: [{ productId: 1, productUnitId: 1, warehouseId: 1, issuedQuantity: 1, unitPrice: 10 }],
+        }, key);
+        assert.strictEqual(response.status, 201);
+        const { issue } = await response.json();
+        const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+          method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}` },
+          body: JSON.stringify({ status: "Issued" }),
+        });
+        assert.strictEqual(confirmed.status, 200);
+        return issue;
+      }
+      const [first, second] = await Promise.all([issueOne("material-create-a01"), issueOne("material-create-b01")]);
+      const replies = await Promise.all([first, second].map((issue, index) => postJson(
+        `/api/material-issues/${issue.issueId}/items/${issue.items[0].itemId}/returns`, ownerToken(),
+        { quantity: 1, warehouseId: 3 }, `material-concurrent-return-${index + 1}`,
+      )));
+      assert.deepStrictEqual(replies.map((response) => response.status), [200, 200]);
+      const [[destination]] = await pool.execute("SELECT quantity FROM inventory WHERE productId = 1 AND productUnitId = 1 AND warehouseId = 3");
+      assert.strictEqual(Number(destination.quantity), 2);
+      const [[returns]] = await pool.execute("SELECT COUNT(*) AS count, SUM(quantityDelta) AS quantity FROM inventory_movement WHERE warehouseId = 3 AND movementType = 'Return'");
+      assert.deepStrictEqual([Number(returns.count), Number(returns.quantity)], [2, 2]);
     });
 
     it("returns 200 for a valid authenticated fulfilment and commits every record", async () => {

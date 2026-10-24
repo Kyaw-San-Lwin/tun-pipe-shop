@@ -92,6 +92,14 @@ export function ReportsIcon(props) {
 export function UsersIcon(props) {
   return <TextIcon char={iconChars.users} {...props} />;
 }
+export function ProfileIcon(props) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true" {...props}>
+      <circle cx="12" cy="8" r="3.5" />
+      <path d="M5 20c.7-3.5 3.2-5.5 7-5.5s6.3 2 7 5.5" strokeLinecap="round" />
+    </svg>
+  );
+}
 export function LogoutIcon(props) {
   return <TextIcon char={iconChars.logout} {...props} />;
 }

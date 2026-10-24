@@ -1,11 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api/client";
 import { Button, Modal, StatusBadge, Alert, LoadingState, EmptyState, Input, Select, PageHeader } from "../components";
+import { checkoutIdempotencyKey, clearCheckoutIdempotencyKey } from "../utils/idempotency";
 
 const validPaymentMethods = ["Cash", "Bank Transfer", "Cheque", "Other"];
 const validStatuses = ["Pending", "Completed", "Failed", "Cancelled"];
 
-function PaymentModal({ payment, onClose, onSave, customers }) {
+function PaymentModal({ payment, onClose, onSave, customers, saving }) {
+  const [submitError, setSubmitError] = useState("");
   const [formData, setFormData] = useState(payment || {
     customerId: "",
     amount: "",
@@ -15,25 +17,34 @@ function PaymentModal({ payment, onClose, onSave, customers }) {
     notes: "",
   });
 
-  function submit(event) {
+  async function submit(event) {
     event.preventDefault();
-    onSave(formData);
+    setSubmitError("");
+    try {
+      await onSave(formData);
+    } catch (requestError) {
+      setSubmitError(requestError.message);
+    }
   }
 
   return (
     <Modal
       isOpen={true}
       onClose={onClose}
+      closeDisabled={saving}
       title={payment ? "Edit Payment" : "Record Payment"}
       size="md"
       actions={
         <>
-          <Button variant="secondary" size="sm" onClick={onClose}>Cancel</Button>
-          <Button type="submit" variant="primary" size="sm" form="payment-form">Save</Button>
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={saving}>Cancel</Button>
+          <Button type="submit" variant="primary" size="sm" form="payment-form" loading={saving}>
+            {saving ? "Saving..." : "Save Payment"}
+          </Button>
         </>
       }
     >
       <form id="payment-form" onSubmit={submit} className="space-y-4">
+        {submitError && <Alert type="error">{submitError}</Alert>}
         <Select
           label="Customer"
           value={formData.customerId}
@@ -106,6 +117,9 @@ export default function PaymentsPage() {
   const [methodFilter, setMethodFilter] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
   const [selectedPayment, setSelectedPayment] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const paymentKeyRef = useRef(null);
 
   useEffect(() => {
     let active = true;
@@ -146,24 +160,36 @@ export default function PaymentsPage() {
   }, [statusFilter, methodFilter, search]);
 
   async function save(formData) {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
     try {
-      await apiRequest(selectedPayment ? `/payments/${selectedPayment.paymentId}` : "/payments", {
-        method: selectedPayment ? "PUT" : "POST",
-        body: JSON.stringify({
-          customerId: Number(formData.customerId),
-          amount: Number(formData.amount),
-          paymentMethod: formData.paymentMethod,
-          referenceNo: formData.referenceNo || null,
-          status: formData.status,
-          notes: formData.notes || null,
-        }),
+      const isEditing = Boolean(selectedPayment);
+      const payload = {
+        customerId: Number(formData.customerId),
+        amount: Number(formData.amount),
+        paymentMethod: formData.paymentMethod,
+        referenceNo: formData.referenceNo || null,
+        status: formData.status,
+        notes: formData.notes || null,
+      };
+      const paymentScope = "payment-create";
+      const headers = isEditing ? undefined : {
+        "Idempotency-Key": checkoutIdempotencyKey(paymentKeyRef, payload, paymentScope),
+      };
+      await apiRequest(isEditing ? `/payments/${selectedPayment.paymentId}` : "/payments", {
+        method: isEditing ? "PUT" : "POST",
+        headers,
+        body: JSON.stringify(payload),
       });
+      if (!isEditing) clearCheckoutIdempotencyKey(paymentKeyRef, paymentScope);
       setMessage(`Payment ${selectedPayment ? "updated" : "created"}.`);
       setModalOpen(false);
       setSelectedPayment(null);
       await load();
-    } catch (requestError) {
-      setError(requestError.message);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   }
 
@@ -206,7 +232,7 @@ export default function PaymentsPage() {
           placeholder="All statuses"
           containerClassName="mb-0"
         />
-        <Button variant="secondary" size="sm" onClick={load} className="h-fit self-end">Refresh</Button>
+        <Button variant="secondary" size="sm" onClick={load} className="h-11 self-end">Refresh</Button>
       </div>
 
       <div className="mt-6 overflow-x-auto rounded-xl bg-white shadow">
@@ -235,7 +261,7 @@ export default function PaymentsPage() {
                   <td className="px-6 py-4">{payment.referenceNo || "-"}</td>
                   <td className="px-6 py-4"><StatusBadge status={payment.status} /></td>
                    <td className="px-6 py-4">
-                     <Button variant="ghost" size="sm" onClick={() => { setSelectedPayment(payment); setModalOpen(true); }}>Edit</Button>
+                     <Button variant="outline" size="sm" onClick={() => { setSelectedPayment(payment); setModalOpen(true); }}>Edit</Button>
                    </td>
                 </tr>
               ))}
@@ -251,6 +277,7 @@ export default function PaymentsPage() {
           onClose={() => { setModalOpen(false); setSelectedPayment(null); }}
           onSave={save}
           customers={customers}
+          saving={saving}
         />
       )}
     </section>

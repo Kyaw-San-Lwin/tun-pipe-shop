@@ -73,6 +73,7 @@ export default function StockAdjustmentModal({ inventory, isOpen, onClose, onSav
     <Modal
       isOpen={isOpen}
       onClose={onClose}
+      closeDisabled={submitting}
       title={`Adjust stock: ${inventory.productName}`}
       size="md"
     >

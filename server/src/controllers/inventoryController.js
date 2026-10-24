@@ -45,9 +45,9 @@ export function validateInventory(data) {
   if (hasProductUnitId && !productUnitId) return "A valid product unit is required.";
   if (!productUnitId && !data.unit?.trim()) return "A product unit is required.";
   const quantity = nonNegativeInteger(data.quantity);
-  const reorderLevel = nonNegativeInteger(data.reorderLevel);
   if (data.quantity === "" || data.quantity === null || data.quantity === undefined || quantity === null) return "Quantity must be zero or greater.";
-  if (data.reorderLevel === "" || data.reorderLevel === null || data.reorderLevel === undefined || reorderLevel === null) return "Reorder level must be zero or greater.";
+  if (data.reorderLevel !== "" && data.reorderLevel !== null && data.reorderLevel !== undefined
+    && nonNegativeInteger(data.reorderLevel) === null) return "Reorder level must be zero or greater, or left blank.";
   return null;
 }
 
@@ -82,6 +82,18 @@ async function verifyReferences(connection, data) {
   const unit = await findProductUnit(connection, productId, productUnitId, data.unit);
   if (!unit) return "The selected unit is not active for this product.";
   return { productId, warehouseId, productUnitId: unit.productUnitId, unit: unit.unitName };
+}
+
+async function ensureInventoryUnitPolicy(connection, productId, productUnitId) {
+  const [[product]] = await connection.execute(
+    "SELECT inventoryTrackingStatus, inventoryUnitId FROM product WHERE productId = ? FOR UPDATE",
+    [productId],
+  );
+  if (product?.inventoryTrackingStatus === "Untracked") return "This product is not configured for inventory tracking.";
+  if (product?.inventoryTrackingStatus === "Tracked" && Number(product.inventoryUnitId) !== Number(productUnitId)) {
+    return "Use the product's configured inventory-tracking unit for stock records.";
+  }
+  return null;
 }
 
 export async function getCalculatedStatus(req, res, next) {
@@ -134,6 +146,15 @@ export async function listInventory(req, res, next) {
     if (stockStatus && !stockStatuses.includes(stockStatus)) return res.status(400).json({ message: "Invalid stock-status filter." });
     const conditions = [];
     const values = [];
+
+    // New policy rows expose only the authoritative inventory unit. Existing
+    // products remain visible by actual recorded units until configured.
+    conditions.push(`(
+      (p.inventoryTrackingStatus = 'Tracked' AND pu.productUnitId = p.inventoryUnitId)
+      OR (p.inventoryTrackingStatus = 'Unconfigured' AND EXISTS (
+        SELECT 1 FROM inventory legacy_balance WHERE legacy_balance.productUnitId = pu.productUnitId
+      ))
+    )`);
     if (search.trim()) {
       conditions.push("p.productName LIKE ?");
       values.push(`%${search.trim()}%`);
@@ -211,10 +232,19 @@ export async function listInventory(req, res, next) {
 
 export async function listInventoryOverview(req, res, next) {
   try {
-    const { search = "", categoryId, stockStatus, page = "1", limit = "25" } = req.query;
+    const { search = "", categoryId, stockStatus, warehouseId, page = "1", limit = "25" } = req.query;
+    const [[policyColumn]] = await pool.execute(
+      `SELECT COUNT(*) AS columnCount FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'product'
+          AND COLUMN_NAME IN ('inventoryTrackingStatus', 'inventoryUnitId')`,
+    );
+    const hasInventoryPolicy = Number(policyColumn.columnCount) === 2;
 
     const validOverviewStatuses = [
       "Out of Stock",
+      "Low Stock",
+      "In Stock",
+      "Reorder Not Configured",
       "Low Total Stock",
       "Replenish Main Shop",
       "Low Total Stock + Replenish Main Shop",
@@ -233,6 +263,14 @@ export async function listInventoryOverview(req, res, next) {
     const conditions = [];
     const values = [];
 
+    conditions.push("pu.status = 'Active'");
+    conditions.push(hasInventoryPolicy
+      ? `((p.inventoryTrackingStatus = 'Tracked' AND pu.productUnitId = p.inventoryUnitId)
+          OR (p.inventoryTrackingStatus = 'Unconfigured' AND EXISTS (
+            SELECT 1 FROM inventory legacy_balance WHERE legacy_balance.productUnitId = pu.productUnitId
+          )))`
+      : `EXISTS (SELECT 1 FROM inventory legacy_balance WHERE legacy_balance.productUnitId = pu.productUnitId)`);
+
     if (search.trim()) {
       conditions.push("p.productName LIKE ?");
       values.push(`%${search.trim()}%`);
@@ -242,6 +280,18 @@ export async function listInventoryOverview(req, res, next) {
       if (!parsedCategoryId) return res.status(400).json({ message: "Invalid category filter." });
       conditions.push("p.categoryId = ?");
       values.push(parsedCategoryId);
+    }
+    if (warehouseId !== undefined && warehouseId !== "") {
+      const parsedWarehouseId = positiveId(warehouseId);
+      if (!parsedWarehouseId) return res.status(400).json({ message: "Invalid warehouse filter." });
+      // Match products that have stock records at this location while retaining
+      // the all-warehouse totals for each returned product-unit.
+      conditions.push(`EXISTS (
+        SELECT 1 FROM inventory location_stock
+        WHERE location_stock.productUnitId = pu.productUnitId
+          AND location_stock.warehouseId = ?
+      )`);
+      values.push(parsedWarehouseId);
     }
 
     const pageNum = Math.max(1, Number(page) || 1);
@@ -256,21 +306,26 @@ export async function listInventoryOverview(req, res, next) {
         p.productName,
         p.categoryId,
         c.categoryName,
+        ${hasInventoryPolicy ? "p.inventoryTrackingStatus" : "'Unconfigured'"} AS inventoryTrackingStatus,
+        ${hasInventoryPolicy ? "p.inventoryUnitId" : "NULL"} AS inventoryUnitId,
         pu.productUnitId,
         pu.unitName AS unit,
         pu.unitType,
-        COALESCE(agg_total.totalQuantity, 0) AS totalStock,
+        agg_total.totalQuantity AS totalStock,
         pu.totalReorderLevel,
-        COALESCE(mains.mainShopQuantity, 0) AS mainShopStock,
+        mains.mainShopQuantity AS mainShopStock,
         pu.mainShopReorderLevel,
-        COALESCE(wms.warehouseQuantity, 0) AS warehouseStock,
+        wms.warehouseQuantity AS warehouseStock,
         MAX(i.updatedAt) AS updatedAt,
         CASE
+          WHEN agg_total.totalQuantity IS NULL THEN 'No Stock Record'
           WHEN COALESCE(agg_total.totalQuantity, 0) = 0 THEN 'Out of Stock'
           WHEN COALESCE(agg_total.totalQuantity, 0) <= pu.totalReorderLevel THEN 'Low Total Stock'
           ELSE 'Total Stock OK'
         END AS totalStatus,
         CASE
+          WHEN agg_total.totalQuantity IS NULL THEN 'No Stock Record'
+          WHEN mains.mainShopQuantity IS NULL THEN 'Main Shop Not Recorded'
           WHEN COALESCE(mains.mainShopQuantity, 0) = 0 THEN 'Main Shop Out'
           WHEN COALESCE(mains.mainShopQuantity, 0) <= pu.mainShopReorderLevel
            AND COALESCE(wms.warehouseQuantity, 0) > 0 THEN 'Replenish Main Shop'
@@ -279,7 +334,9 @@ export async function listInventoryOverview(req, res, next) {
           ELSE 'Main Shop OK'
         END AS mainShopStatus,
         CASE
+          WHEN agg_total.totalQuantity IS NULL THEN 'No Stock Record'
           WHEN COALESCE(agg_total.totalQuantity, 0) = 0 THEN 'Out of Stock'
+          WHEN pu.totalReorderLevel IS NULL OR pu.totalReorderLevel <= 0 THEN 'Reorder Not Configured'
           WHEN COALESCE(agg_total.totalQuantity, 0) <= pu.totalReorderLevel
            AND COALESCE(mains.mainShopQuantity, 0) <= pu.mainShopReorderLevel
            AND COALESCE(wms.warehouseQuantity, 0) > 0 THEN 'Low Total Stock + Replenish Main Shop'
@@ -314,31 +371,83 @@ export async function listInventoryOverview(req, res, next) {
         WHERE wu.warehouseType != 'Main Shop'
         GROUP BY iu.productId, iu.productUnitId
       ) wms ON wms.productId = pu.productId AND wms.productUnitId = pu.productUnitId
-      WHERE pu.status = 'Active'
       ${whereClause}
       GROUP BY pu.productUnitId, p.productId, p.productName, p.categoryId, c.categoryName,
+               ${hasInventoryPolicy ? "p.inventoryTrackingStatus, p.inventoryUnitId," : ""}
                pu.unitName, pu.unitType, pu.totalReorderLevel, pu.mainShopReorderLevel,
                agg_total.totalQuantity, mains.mainShopQuantity, wms.warehouseQuantity
     `;
 
-    const countSql = `SELECT COUNT(*) AS total FROM (${baseSql}) AS counted`;
-    const [[countResult]] = await pool.execute(countSql, values);
+    const productStatusFilter = stockStatus === "Low Stock"
+      ? "WHERE totalStatus = 'Low Total Stock'"
+      : stockStatus === "In Stock"
+        ? "WHERE totalStatus = 'Total Stock OK' AND combinedStatus <> 'Reorder Not Configured'"
+        : stockStatus
+          ? "WHERE combinedStatus = ?"
+          : "";
+    const countSql = `
+      SELECT COUNT(*) AS total
+      FROM (
+        SELECT productId
+        FROM (${baseSql}) AS unit_rows
+        ${productStatusFilter}
+        GROUP BY productId
+      ) AS counted_products`;
+    const usesStatusValue = Boolean(stockStatus) && !["Low Stock", "In Stock"].includes(stockStatus);
+    const countValues = usesStatusValue ? [...values, stockStatus] : values;
+    const [[countResult]] = await pool.execute(countSql, countValues);
     const totalItems = Number(countResult.total);
     const totalPages = Math.ceil(totalItems / limitNum) || 1;
 
-    const havingClause = stockStatus ? `HAVING combinedStatus = ?` : "";
-    const dataValues = stockStatus ? [...values, stockStatus] : [...values];
-
-    const [items] = await pool.execute(
-      `${baseSql}
-      ${havingClause}
-      ORDER BY p.productName, pu.unitName
-      LIMIT ? OFFSET ?`,
-      [...dataValues, limitNum, offset],
+    const [productRows] = await pool.execute(
+      `SELECT productId, MIN(productName) AS productName
+       FROM (${baseSql}) AS unit_rows
+       ${productStatusFilter}
+       GROUP BY productId
+       ORDER BY productName, productId
+       LIMIT ? OFFSET ?`,
+      [...countValues, limitNum, offset],
     );
 
+    let inventory = [];
+    if (productRows.length > 0) {
+      const productIds = productRows.map((row) => row.productId);
+      const placeholders = productIds.map(() => "?").join(", ");
+      const [unitRows] = await pool.execute(
+        `SELECT * FROM (${baseSql}) AS unit_rows
+         WHERE productId IN (${placeholders})
+         ORDER BY productName, unit`,
+        [...values, ...productIds],
+      );
+
+      const productsById = new Map();
+      for (const unit of unitRows) {
+        let product = productsById.get(unit.productId);
+        if (!product) {
+          product = {
+            productId: unit.productId,
+            productName: unit.productName,
+            categoryId: unit.categoryId,
+            categoryName: unit.categoryName,
+            inventoryTrackingStatus: unit.inventoryTrackingStatus,
+            inventoryUnitId: unit.inventoryUnitId,
+            updatedAt: unit.updatedAt,
+            units: [],
+          };
+          productsById.set(unit.productId, product);
+        }
+        product.units.push(unit);
+        if (unit.updatedAt && (!product.updatedAt || unit.updatedAt > product.updatedAt)) {
+          product.updatedAt = unit.updatedAt;
+        }
+      }
+      inventory = productRows
+        .map((row) => productsById.get(row.productId))
+        .filter(Boolean);
+    }
+
     return res.json({
-      inventory: items,
+      inventory,
       pagination: { currentPage: pageNum, pageSize: limitNum, totalItems, totalPages },
     });
   } catch (error) {
@@ -348,24 +457,45 @@ export async function listInventoryOverview(req, res, next) {
 
 export async function getInventorySummary(req, res, next) {
   try {
+    const [[policyColumn]] = await pool.execute(
+      `SELECT COUNT(*) AS columnCount FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'product'
+          AND COLUMN_NAME IN ('inventoryTrackingStatus', 'inventoryUnitId')`,
+    );
+    const hasInventoryPolicy = Number(policyColumn.columnCount) === 2;
     const [[stockRecordsCount]] = await pool.execute("SELECT COUNT(*) AS total FROM inventory");
     const [[warehousesCount]] = await pool.execute("SELECT COUNT(*) AS total FROM warehouse WHERE status = 'Active'");
     const [[productCount]] = await pool.execute("SELECT COUNT(*) AS total FROM product WHERE status = 'Active'");
-    const [[lowStockCount]] = await pool.execute(
-      `SELECT COUNT(*) AS total
-       FROM inventory i
-       JOIN product p ON p.productId = i.productId
-       ${AGG_JOIN}
-       WHERE COALESCE(agg.totalQuantity, i.quantity) > 0
-         AND COALESCE(agg.totalQuantity, i.quantity) <= COALESCE(agg.maxReorderLevel, i.reorderLevel)`,
-    );
-    const [[outOfStockCount]] = await pool.execute(
-      `SELECT COUNT(*) AS total
-       FROM inventory i
-       JOIN product p ON p.productId = i.productId
-       ${AGG_JOIN}
-       WHERE COALESCE(agg.totalQuantity, 0) = 0`,
-    );
+    const [[unitStatusCounts]] = hasInventoryPolicy
+      ? await pool.execute(
+        `SELECT COUNT(*) AS totalProductUnits,
+              SUM(CASE WHEN stock.totalQuantity = 0 THEN 1 ELSE 0 END) AS outOfStockCount,
+              SUM(CASE WHEN stock.totalQuantity > 0
+                        AND pu.totalReorderLevel > 0
+                        AND stock.totalQuantity <= pu.totalReorderLevel THEN 1 ELSE 0 END) AS lowStockCount,
+              SUM(CASE WHEN stock.totalQuantity > 0
+                        AND (pu.totalReorderLevel IS NULL OR pu.totalReorderLevel <= 0) THEN 1 ELSE 0 END) AS reorderNotConfiguredCount
+       FROM product_unit pu
+       JOIN product p ON p.productId = pu.productId AND p.status = 'Active'
+       LEFT JOIN (SELECT productUnitId, SUM(quantity) AS totalQuantity FROM inventory GROUP BY productUnitId) stock
+         ON stock.productUnitId = pu.productUnitId
+       WHERE pu.status = 'Active'
+         AND ((p.inventoryTrackingStatus = 'Tracked' AND p.inventoryUnitId = pu.productUnitId)
+           OR (p.inventoryTrackingStatus = 'Unconfigured' AND stock.totalQuantity IS NOT NULL))`,
+      )
+      : await pool.execute(
+        `SELECT COUNT(*) AS totalProductUnits,
+                SUM(CASE WHEN stock.totalQuantity = 0 THEN 1 ELSE 0 END) AS outOfStockCount,
+                SUM(CASE WHEN stock.totalQuantity > 0 AND pu.totalReorderLevel > 0
+                          AND stock.totalQuantity <= pu.totalReorderLevel THEN 1 ELSE 0 END) AS lowStockCount,
+                SUM(CASE WHEN stock.totalQuantity > 0
+                          AND (pu.totalReorderLevel IS NULL OR pu.totalReorderLevel <= 0) THEN 1 ELSE 0 END) AS reorderNotConfiguredCount
+         FROM product_unit pu
+         JOIN product p ON p.productId = pu.productId AND p.status = 'Active'
+         LEFT JOIN (SELECT productUnitId, SUM(quantity) AS totalQuantity FROM inventory GROUP BY productUnitId) stock
+           ON stock.productUnitId = pu.productUnitId
+         WHERE pu.status = 'Active' AND stock.totalQuantity IS NOT NULL`,
+      );
     const [[replenishmentCount]] = await pool.execute(
       "SELECT COUNT(*) AS total FROM v_inventory_overview WHERE mainShopStatus = 'Replenish Main Shop' COLLATE utf8mb4_0900_ai_ci",
     );
@@ -413,8 +543,10 @@ export async function getInventorySummary(req, res, next) {
       summary: {
         totalStockRecords: stockRecordsCount.total,
         totalActiveProducts: productCount.total,
-        lowStockCount: lowStockCount.total,
-        outOfStockCount: outOfStockCount.total,
+        totalProductUnits: Number(unitStatusCounts.totalProductUnits || 0),
+        lowStockCount: Number(unitStatusCounts.lowStockCount || 0),
+        outOfStockCount: Number(unitStatusCounts.outOfStockCount || 0),
+        reorderNotConfiguredCount: Number(unitStatusCounts.reorderNotConfiguredCount || 0),
         replenishmentNeeded: replenishmentCount.total,
         storageLocations: warehousesCount.total,
       },
@@ -445,11 +577,14 @@ export async function createInventory(req, res, next) {
     const references = await verifyReferences(connection, req.body);
     if (typeof references === "string") return res.status(400).json({ message: references });
     const quantity = Number(req.body.quantity);
-    const reorderLevel = Number(req.body.reorderLevel);
+    const reorderLevel = req.body.reorderLevel === "" || req.body.reorderLevel == null ? null : Number(req.body.reorderLevel);
     const movementType = req.body.movementType || "Initial Stock";
     if (!validateMovementType(movementType)) return res.status(400).json({ message: "Invalid movement type." });
 
     await connection.beginTransaction();
+
+    const policyError = await ensureInventoryUnitPolicy(connection, references.productId, references.productUnitId);
+    if (policyError) { await connection.rollback(); return res.status(409).json({ message: policyError }); }
 
     const [result] = await connection.execute(
       `INSERT INTO inventory
@@ -510,9 +645,11 @@ export async function updateInventory(req, res, next) {
       await connection.rollback();
       return res.status(400).json({ message: references });
     }
+    const policyError = await ensureInventoryUnitPolicy(connection, references.productId, references.productUnitId);
+    if (policyError) { await connection.rollback(); return res.status(409).json({ message: policyError }); }
 
     const quantity = Number(req.body.quantity);
-    const reorderLevel = Number(req.body.reorderLevel);
+    const reorderLevel = req.body.reorderLevel === "" || req.body.reorderLevel == null ? null : Number(req.body.reorderLevel);
     const quantityDelta = quantity - Number(existing.quantity);
 
     await connection.execute(
@@ -595,8 +732,22 @@ export async function getProductInventory(req, res, next) {
   try {
     const productId = positiveId(req.params.productId);
     if (!productId) return res.status(400).json({ message: "Invalid product identifier." });
+    const [[policyColumn]] = await pool.execute(
+      `SELECT COUNT(*) AS columnCount FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'product'
+          AND COLUMN_NAME IN ('inventoryTrackingStatus', 'inventoryUnitId')`,
+    );
+    const hasInventoryPolicy = Number(policyColumn.columnCount) === 2;
+    const policySelect = hasInventoryPolicy
+      ? "p.inventoryTrackingStatus, p.inventoryUnitId"
+      : "'Unconfigured' AS inventoryTrackingStatus, NULL AS inventoryUnitId";
+    const policyFilter = hasInventoryPolicy
+      ? `AND (p.inventoryTrackingStatus = 'Tracked' AND i.productUnitId = p.inventoryUnitId
+          OR p.inventoryTrackingStatus = 'Unconfigured')`
+      : "";
     const [items] = await pool.execute(
-      `SELECT i.inventoryId, i.productId, p.productName, i.warehouseId, w.warehouseName, w.location,
+      `SELECT i.inventoryId, i.productId, p.productName, ${policySelect},
+               i.warehouseId, w.warehouseName, w.location,
                i.productUnitId, pu.unitName AS unit, i.quantity, i.reorderLevel,
                ${AGG_STOCK_STATUS},
                i.updatedAt, i.updatedBy
@@ -606,6 +757,7 @@ export async function getProductInventory(req, res, next) {
         JOIN product_unit pu ON pu.productUnitId = i.productUnitId
         ${AGG_JOIN}
         WHERE i.productId = ?
+          ${policyFilter}
         ORDER BY w.warehouseName, pu.unitName`,
       [productId],
     );

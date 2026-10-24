@@ -1,56 +1,148 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { apiRequest } from "../api/client";
 import { Button, Modal, StatusBadge, Alert, LoadingState, EmptyState, Input, Select, PageHeader } from "../components";
+import useAsyncSubmit from "../hooks/useAsyncSubmit";
+import { checkoutIdempotencyKey, clearCheckoutIdempotencyKey } from "../utils/idempotency";
 
 const validStatuses = ["Pending", "In Transit", "Delivered", "Failed"];
+const DELIVERY_LINE_PAGE_SIZE = 50;
 
 function DeliveryModal({ sale, onClose, onSave }) {
+  const { pending, error, run } = useAsyncSubmit();
   const [formData, setFormData] = useState({
     deliveryAddress: "",
-    deliveredQuantity: "",
     vehicleType: "",
     deliverBy: "",
     status: "Pending",
     notes: "",
   });
+  const [quantities, setQuantities] = useState(() => Object.fromEntries(
+    (sale.deliveryLines || []).map((line) => [line.saleItemId, ""]),
+  ));
+  const [packagingDetails, setPackagingDetails] = useState({});
+  const [lineSearch, setLineSearch] = useState("");
+  const [linePage, setLinePage] = useState(1);
+  const allLines = sale.deliveryLines || [];
+  const normalizedLineSearch = lineSearch.trim().toLocaleLowerCase();
+  const filteredLines = normalizedLineSearch
+    ? allLines.filter((line) => `${line.productName || ""} ${line.unit || ""} ${line.saleItemId}`.toLocaleLowerCase().includes(normalizedLineSearch))
+    : allLines;
+  const linePageCount = Math.max(1, Math.ceil(filteredLines.length / DELIVERY_LINE_PAGE_SIZE));
+  const currentLinePage = Math.min(linePage, linePageCount);
+  const visibleLines = filteredLines.slice(
+    (currentLinePage - 1) * DELIVERY_LINE_PAGE_SIZE,
+    currentLinePage * DELIVERY_LINE_PAGE_SIZE,
+  );
 
   if (!sale) return null;
 
-  const saleTotalQuantity = sale.items?.reduce((sum, item) => sum + Number(item.quantity), 0) || 0;
-
   function submit(event) {
     event.preventDefault();
-    onSave({
+    const items = (sale.deliveryLines || []).map((line) => ({
+      saleItemId: Number(line.saleItemId),
+      quantity: Number(quantities[line.saleItemId] || 0),
+      packagingDetails: packagingDetails[line.saleItemId] || "",
+    })).filter((item) => item.quantity > 0);
+    run(() => onSave({
       saleId: sale.saleId,
       deliveryAddress: formData.deliveryAddress,
-      deliveredQuantity: Number(formData.deliveredQuantity) || 0,
+      items,
       status: formData.status,
       vehicleType: formData.vehicleType || null,
       deliverBy: formData.deliverBy || null,
       notes: formData.notes || null,
-    });
+    }));
   }
 
   return (
     <Modal
       isOpen={true}
       onClose={onClose}
+      closeDisabled={pending}
       title="Create Delivery"
-      size="md"
+      size="4xl"
       actions={
         <>
-          <Button variant="secondary" size="sm" onClick={onClose}>Cancel</Button>
-          <Button type="submit" variant="primary" size="sm" form="delivery-form">Create Delivery</Button>
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={pending}>Cancel</Button>
+          <Button type="submit" variant="primary" size="sm" form="delivery-form" loading={pending}>{pending ? "Creating..." : "Create Delivery"}</Button>
         </>
       }
     >
       <form id="delivery-form" onSubmit={submit} className="space-y-4">
+        {error && <Alert type="error">{error}</Alert>}
         <div className="rounded-lg bg-slate-50 p-4">
           <p className="text-sm">
             <span className="font-medium">Sale #{sale.saleId}</span>
             &nbsp;|&nbsp; Customer: {sale.customerName || "Walk-in"}
             &nbsp;|&nbsp; Total: {Number(sale.totalAmount).toLocaleString("en-MM")} MMK
           </p>
+        </div>
+
+        {Number(sale.legacyUnallocatedQuantity || 0) > 0 && (
+          <Alert type="warning">
+            This order has {sale.legacyUnallocatedQuantity} unallocated legacy delivery quantity. Review its historical paperwork before recording line-level deliveries.
+          </Alert>
+        )}
+
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-800">Delivery quantities by sale line</h3>
+              <p className="mt-1 text-sm text-slate-500">{filteredLines.length} of {allLines.length} sale lines · showing up to {DELIVERY_LINE_PAGE_SIZE} at a time</p>
+            </div>
+            <Input
+              aria-label="Search sale lines"
+              name="delivery-line-search"
+              placeholder="Search products or units"
+              value={lineSearch}
+              onChange={(event) => { setLineSearch(event.target.value); setLinePage(1); }}
+              containerClassName="mb-0 w-full sm:w-72"
+            />
+          </div>
+          <div className="max-h-[42vh] space-y-2 overflow-y-auto pr-1">
+          {visibleLines.map((line) => (
+            <div key={line.saleItemId} className="grid gap-2 rounded-lg border border-slate-200 p-2 sm:grid-cols-[minmax(0,1fr)_10rem_16rem] sm:items-center">
+              <div className="text-sm">
+                <p className="font-medium">{line.productName} <span className="text-slate-500">({line.unit})</span></p>
+                <p className="text-slate-600">Ordered {line.orderedQuantity} · delivered {line.deliveredQuantity} · reserved {Number(line.reservedQuantity) - Number(line.deliveredQuantity)} · remaining {line.remainingQuantity} {line.unit}</p>
+              </div>
+              <Input
+                label={`Quantity (${line.unit})`}
+                type="number"
+                min="0"
+                max={line.remainingQuantity}
+                step="0.001"
+                value={quantities[line.saleItemId]}
+                disabled={Number(sale.legacyUnallocatedQuantity || 0) > 0 || Number(line.remainingQuantity) <= 0}
+                onChange={(event) => setQuantities((current) => ({ ...current, [line.saleItemId]: event.target.value }))}
+                containerClassName="mb-0"
+              />
+              <Input
+                label="Packaging (optional)"
+                name={`packaging-${line.saleItemId}`}
+                placeholder="e.g. 4 bundles of 10; 1 carton"
+                maxLength={255}
+                value={packagingDetails[line.saleItemId] || ""}
+                onChange={(event) => setPackagingDetails((current) => ({ ...current, [line.saleItemId]: event.target.value }))}
+                containerClassName="mb-0"
+              />
+            </div>
+          ))}
+          </div>
+          {allLines.length === 0 && <p className="text-sm text-slate-500">This sale has no delivery lines.</p>}
+          {allLines.length > 0 && filteredLines.length === 0 && <p className="text-sm text-slate-500">No sale lines match “{lineSearch}”.</p>}
+          {filteredLines.length > DELIVERY_LINE_PAGE_SIZE && (
+            <div className="flex items-center justify-between gap-3 border-t border-slate-200 pt-3">
+              <span className="text-sm text-slate-600">
+                Showing {(currentLinePage - 1) * DELIVERY_LINE_PAGE_SIZE + 1}–{Math.min(currentLinePage * DELIVERY_LINE_PAGE_SIZE, filteredLines.length)} of {filteredLines.length}
+              </span>
+              <div className="flex gap-2">
+                <Button type="button" variant="secondary" size="sm" disabled={currentLinePage <= 1} onClick={() => setLinePage((page) => Math.max(1, page - 1))}>Previous</Button>
+                <Button type="button" variant="secondary" size="sm" disabled={currentLinePage >= linePageCount} onClick={() => setLinePage((page) => Math.min(linePageCount, page + 1))}>Next</Button>
+              </div>
+            </div>
+          )}
         </div>
 
         <label className="block text-sm font-medium text-slate-700">
@@ -65,17 +157,6 @@ function DeliveryModal({ sale, onClose, onSave }) {
         </label>
 
         <div className="grid gap-4 sm:grid-cols-2">
-          <Input
-            label="Delivered quantity"
-            type="number"
-            min="0"
-            step="0.001"
-            max={saleTotalQuantity}
-            value={formData.deliveredQuantity}
-            onChange={(event) => setFormData({ ...formData, deliveredQuantity: event.target.value })}
-            required
-            containerClassName="mb-0"
-          />
           <Select
             label="Status"
             value={formData.status}
@@ -95,9 +176,9 @@ function DeliveryModal({ sale, onClose, onSave }) {
 
         <Input
           label="Deliver by"
+          type="datetime-local"
           value={formData.deliverBy}
           onChange={(event) => setFormData({ ...formData, deliverBy: event.target.value })}
-          placeholder="Delivery person or company"
           containerClassName="mb-0"
         />
 
@@ -156,6 +237,7 @@ function SaleSelector({ sales, onSelect, onCancel, loadingSales }) {
               <thead className="bg-slate-50 text-sm text-slate-600">
                 <tr>
                   <th className="px-4 py-2">Customer</th>
+                  <th className="px-4 py-2">Sale type</th>
                   <th className="px-4 py-2">Date</th>
                   <th className="px-4 py-2">Total</th>
                   <th className="px-4 py-2"></th>
@@ -165,6 +247,7 @@ function SaleSelector({ sales, onSelect, onCancel, loadingSales }) {
                 {filtered.map((sale) => (
                   <tr key={sale.saleId}>
                     <td className="px-4 py-2">{sale.customerName || "Walk-in"}</td>
+                    <td className="px-4 py-2">{sale.saleType}</td>
                     <td className="px-4 py-2">{new Date(sale.saleDate).toLocaleDateString()}</td>
                     <td className="px-4 py-2">{Number(sale.totalAmount).toLocaleString("en-MM")} MMK</td>
                     <td className="px-4 py-2">
@@ -184,6 +267,10 @@ function SaleSelector({ sales, onSelect, onCancel, loadingSales }) {
 }
 
 export default function DeliveriesPage() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const deliveryKeyRef = useRef(null);
+  const initialSaleHandledRef = useRef(false);
   const [deliveries, setDeliveries] = useState([]);
   const [sales, setSales] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -194,6 +281,7 @@ export default function DeliveriesPage() {
   const [statusFilter, setStatusFilter] = useState("");
   const [showSaleSelector, setShowSaleSelector] = useState(false);
   const [deliverySale, setDeliverySale] = useState(null);
+  const hasDeliveryFilters = Boolean(search.trim() || statusFilter);
 
   async function load() {
     setLoading(true);
@@ -211,6 +299,23 @@ export default function DeliveriesPage() {
     }
   }
 
+  const handleSelectSale = useCallback(async (sale) => {
+    try {
+      const [saleData, deliveryData] = await Promise.all([
+        apiRequest(`/sales/${sale.saleId}`),
+        apiRequest(`/deliveries/sales/${sale.saleId}/lines`),
+      ]);
+      setDeliverySale({
+        ...saleData.sale,
+        ...deliveryData,
+        deliveryLines: deliveryData.lines || [],
+      });
+      setShowSaleSelector(false);
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     const params = new URLSearchParams();
@@ -226,31 +331,42 @@ export default function DeliveriesPage() {
   useEffect(() => {
     let active = true;
     apiRequest("/sales?status=Completed")
-      .then((data) => { if (active) setSales(data.sales); })
+      .then((data) => {
+        if (!active) return;
+        setSales(data.sales);
+        const targetSaleId = Number(location.state?.selectSaleId);
+        if (!targetSaleId || initialSaleHandledRef.current) return;
+        initialSaleHandledRef.current = true;
+        navigate(location.pathname, { replace: true, state: null });
+        const sale = data.sales.find((candidate) => Number(candidate.saleId) === targetSaleId);
+        if (sale) {
+          handleSelectSale(sale);
+        } else {
+          setError("That completed sale is not available for delivery.");
+        }
+      })
       .catch((requestError) => { if (active) setError(requestError.message); })
       .finally(() => { if (active) setLoadingSales(false); });
     return () => { active = false; };
-  }, []);
-
-  async function handleSelectSale(sale) {
-    try {
-      const data = await apiRequest(`/sales/${sale.saleId}`);
-      setDeliverySale(data.sale);
-      setShowSaleSelector(false);
-    } catch (requestError) {
-      setError(requestError.message);
-    }
-  }
+  }, [handleSelectSale, location.pathname, location.state, navigate]);
 
   async function createDelivery(payload) {
-    try {
-      const data = await apiRequest("/deliveries", { method: "POST", body: JSON.stringify(payload) });
-      setMessage(`Delivery #${data.delivery.deliveryId} created for sale #${payload.saleId}.`);
-      setDeliverySale(null);
-      await load();
-    } catch (requestError) {
-      setError(requestError.message);
-    }
+    const scope = `delivery-create-${payload.saleId}`;
+    const idempotencyKey = checkoutIdempotencyKey(deliveryKeyRef, payload, scope);
+    const data = await apiRequest("/deliveries", {
+      method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify(payload),
+    });
+    clearCheckoutIdempotencyKey(deliveryKeyRef, scope);
+    setMessage(`Delivery #${data.delivery.deliveryId} created for sale #${payload.saleId}.`);
+    setDeliverySale(null);
+    await load();
+  }
+
+  function closeDeliveryModal() {
+    if (deliverySale) clearCheckoutIdempotencyKey(deliveryKeyRef, `delivery-create-${deliverySale.saleId}`);
+    setDeliverySale(null);
   }
 
   async function updateStatus(deliveryId, newStatus) {
@@ -291,13 +407,32 @@ export default function DeliveriesPage() {
           placeholder="All statuses"
           containerClassName="mb-0"
         />
-        <Button variant="secondary" size="sm" onClick={load} className="h-fit self-end">Refresh</Button>
+        <Button variant="secondary" size="sm" onClick={load} className="h-11 self-end">Refresh</Button>
         <div className="text-sm text-slate-500 self-center">{sales.length} completed sales available</div>
       </div>
 
       <div className="mt-6 overflow-x-auto rounded-xl bg-white shadow">
         {loading && <LoadingState text="Loading deliveries..." />}
-        {!loading && deliveries.length === 0 && <EmptyState title="No deliveries found" description="No deliveries have been recorded yet." />}
+        {!loading && deliveries.length === 0 && (
+          <EmptyState
+            title={hasDeliveryFilters ? "No matching deliveries" : "No deliveries recorded yet"}
+            description={hasDeliveryFilters
+              ? "Try a different customer search or status, or clear the filters to see all deliveries."
+              : "Completed sales do not appear here until a delivery is created. Select + New Delivery to record the first shipment."}
+          >
+            {hasDeliveryFilters && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                className="mt-4"
+                onClick={() => { setSearch(""); setStatusFilter(""); }}
+              >
+                Clear filters
+              </Button>
+            )}
+          </EmptyState>
+        )}
         {!loading && deliveries.length > 0 && (
           <table className="w-full min-w-[900px] text-left">
             <thead className="bg-slate-50 text-sm text-slate-600">
@@ -305,7 +440,7 @@ export default function DeliveriesPage() {
                 <th className="px-6 py-4">Customer</th>
                 <th className="px-6 py-4">Address</th>
                 <th className="px-6 py-4">Date</th>
-                <th className="px-6 py-4">Qty</th>
+                <th className="px-6 py-4">Products and quantities</th>
                 <th className="px-6 py-4">Status</th>
                 <th className="px-6 py-4">Actions</th>
               </tr>
@@ -316,7 +451,16 @@ export default function DeliveriesPage() {
                   <td className="px-6 py-4 font-medium">{delivery.customerName || "Walk-in"}</td>
                   <td className="px-6 py-4">{delivery.deliveryAddress}</td>
                   <td className="px-6 py-4">{new Date(delivery.deliveryDate).toLocaleDateString()}</td>
-                  <td className="px-6 py-4">{delivery.deliveredQuantity}</td>
+                  <td className="px-6 py-4">
+                    {delivery.legacyUnallocated ? (
+                      <span className="text-amber-700">Unallocated legacy quantity: {delivery.deliveredQuantity} (unit and product unknown)</span>
+                    ) : delivery.lineItems.map((item) => (
+                      <div key={item.deliveryItemId}>
+                        {item.productName}: {item.quantity} {item.unit}
+                        {item.packagingDetails && <span className="text-slate-500"> · {item.packagingDetails}</span>}
+                      </div>
+                    ))}
+                  </td>
                   <td className="px-6 py-4"><StatusBadge status={delivery.status} /></td>
                   <td className="px-6 py-4">
                     {delivery.status !== "Delivered" && delivery.status !== "Failed" && (
@@ -356,7 +500,7 @@ export default function DeliveriesPage() {
       {deliverySale && (
         <DeliveryModal
           sale={deliverySale}
-          onClose={() => setDeliverySale(null)}
+          onClose={closeDeliveryModal}
           onSave={createDelivery}
         />
       )}

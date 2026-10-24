@@ -1,4 +1,5 @@
 const { test, expect } = require("@playwright/test");
+let deliveryCreateRequests = [];
 
 const MOCK_SALE = {
   saleId: 42,
@@ -116,6 +117,8 @@ const MOCK_DELIVERIES = [
     status: "Delivered",
     trackingNumber: "TRACK-001",
     carrier: "Fast Logistics",
+    legacyUnallocated: false,
+    lineItems: [{ deliveryItemId: 51, saleItemId: 101, productName: 'Steel Pipe 4"', quantity: 5, unit: " piece", orderedQuantity: 10 }],
     customerName: "Wholesale Corp",
     assignedTo: "owner",
   },
@@ -220,6 +223,7 @@ const MOCK_AVAILABILITY_2 = {
 };
 
 function setupMockRoutes(page) {
+  deliveryCreateRequests = [];
   page.route("**/api/auth/profile", async (route) => {
     await route.fulfill({
       status: 200,
@@ -280,6 +284,10 @@ function setupMockRoutes(page) {
 
   page.route("**/api/deliveries**", async (route) => {
     if (route.request().method() === "POST") {
+      deliveryCreateRequests.push({
+        key: route.request().headers()["idempotency-key"],
+        body: route.request().postDataJSON(),
+      });
       await route.fulfill({
         status: 201,
         contentType: "application/json",
@@ -292,6 +300,29 @@ function setupMockRoutes(page) {
         body: JSON.stringify({ deliveries: MOCK_DELIVERIES }),
       });
     }
+  });
+
+  page.route("**/api/deliveries/sales/42/lines", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        saleId: 42,
+        legacyUnallocatedQuantity: 0,
+        legacyDeliveryCount: 0,
+        lines: MOCK_SALE.items.map((item, index) => ({
+          saleItemId: item.saleItemId,
+          productId: item.productId,
+          productName: item.productName,
+          productUnitId: item.productUnitId,
+          unit: item.unit,
+          orderedQuantity: item.quantity,
+          deliveredQuantity: index === 0 ? 5 : 0,
+          reservedQuantity: index === 0 ? 5 : 0,
+          remainingQuantity: index === 0 ? 5 : item.quantity,
+        })),
+      }),
+    });
   });
 
   page.route("**/api/sales-returns**", async (route) => {
@@ -570,11 +601,12 @@ test.describe("SaleDetailPage - Modal accessibility", () => {
     await expect(modal.locator("text=Payment amount cannot be greater than the outstanding balance")).toBeVisible();
   });
 
-  test("Delivery form: validation error when no deliver-by", async ({ page }) => {
+  test("Delivery form: validation error when no scheduled delivery time", async ({ page }) => {
     await page.getByRole("button", { name: "New Delivery" }).click();
     const modal = page.locator('.rounded-xl.bg-white.shadow-xl');
+    await modal.getByLabel("Quantity ( piece)").first().fill("1");
     await modal.getByRole("button", { name: "Create" }).click();
-    const error = page.locator("text=Please enter who will deliver this order.");
+    const error = page.locator("text=Please enter a scheduled delivery time.");
     await expect(error).toBeVisible();
   });
 
@@ -647,8 +679,8 @@ test.describe("SaleDetailPage - Business workflows", () => {
     await page.waitForTimeout(500);
     await page.getByRole("button", { name: /Fulfil \d+/ }).first().click();
     const modal = page.locator('.rounded-xl.bg-white.shadow-xl');
-    await expect(modal.locator("text=Main Shop")).toBeVisible();
-    await expect(modal.locator("text=Warehouse A").first()).toBeVisible();
+    await expect(modal.getByText("Main Shop", { exact: true })).toBeVisible();
+    await expect(modal.getByText("Warehouse A", { exact: true })).toBeVisible();
   });
 
   test("C: Fulfil Stock submission succeeds without logout", async ({ page }) => {
@@ -702,7 +734,7 @@ test.describe("SaleDetailPage - Business workflows", () => {
     await modal.getByRole("button", { name: "Fulfil Stock" }).click();
     await expect(page).toHaveURL(/.*\/sales\/wholesale\/42/);
     expect(await page.evaluate(() => localStorage.getItem("authToken"))).not.toBeNull();
-    await expect(page.locator("text=Insufficient stock in the selected warehouse.")).toBeVisible();
+    await expect(page.getByText("There isn't enough stock in the selected warehouse. Check the available quantity or choose another warehouse.", { exact: true })).toBeVisible();
   });
 
   test("C: Fulfil Stock with a 500 response keeps the valid session (mocked transport)", async ({ page }) => {
@@ -719,7 +751,7 @@ test.describe("SaleDetailPage - Business workflows", () => {
     await modal.getByRole("button", { name: "Fulfil Stock" }).click();
     await expect(page).toHaveURL(/.*\/sales\/wholesale\/42/);
     expect(await page.evaluate(() => localStorage.getItem("authToken"))).not.toBeNull();
-    await expect(page.locator("text=An unexpected server error occurred.")).toBeVisible();
+    await expect(page.getByText("We couldn't complete this action. Please try again. If the problem continues, contact the system administrator.", { exact: true })).toBeVisible();
   });
 
   test("C: Fulfil Stock with a 403 permission response keeps the valid session (mocked transport)", async ({ page }) => {
@@ -736,7 +768,7 @@ test.describe("SaleDetailPage - Business workflows", () => {
     await modal.getByRole("button", { name: "Fulfil Stock" }).click();
     await expect(page).toHaveURL(/.*\/sales\/wholesale\/42/);
     expect(await page.evaluate(() => localStorage.getItem("authToken"))).not.toBeNull();
-    await expect(page.locator("text=You do not have permission for this action.")).toBeVisible();
+    await expect(page.getByText("You don't have permission to do that. Contact the owner if you need access.", { exact: true })).toBeVisible();
   });
 
   test("D: Sales return shows returnable quantities", async ({ page }) => {
@@ -767,15 +799,29 @@ test.describe("SaleDetailPage - Business workflows", () => {
     await expect(modal2).toBeVisible();
   });
 
-  test("E: Planned quantity shown in delivery form", async ({ page }) => {
+  test("E: Delivery form shows quantities by product line and unit", async ({ page }) => {
     await page.getByRole("button", { name: "New Delivery" }).click();
-    await expect(page.locator("text=Planned quantity").first()).toBeVisible();
-    await expect(page.locator("text=15 piece").first()).toBeVisible();
+    await expect(page.getByText("Quantities by product and unit")).toBeVisible();
+    await expect(page.getByText(/Ordered 10.*delivered 5.*remaining 5/)).toBeVisible();
+    await expect(page.getByText(/Ordered 5.*delivered 0.*remaining 5/)).toBeVisible();
   });
 
-  test("E: Delivery form shows planned with helper text", async ({ page }) => {
+  test("E: Delivery form requires product-line quantity instead of aggregate quantity", async ({ page }) => {
     await page.getByRole("button", { name: "New Delivery" }).click();
-    await expect(page.locator("text=/Planned: 15/")).toBeVisible();
+    await expect(page.getByLabel("Quantity ( piece)").first()).toBeVisible();
+    await expect(page.getByLabel("Delivered Quantity")).toHaveCount(0);
+  });
+
+  test("E: Delivery submission sends a sale-line quantity and a stable request key", async ({ page }) => {
+    await page.getByRole("button", { name: "New Delivery" }).click();
+    await page.getByLabel("Quantity ( piece)").first().fill("2");
+    await page.getByLabel("Scheduled delivery time").fill("2025-01-18T10:30");
+    await page.getByRole("button", { name: "Create", exact: true }).click();
+    await expect(page.locator('.rounded-xl.bg-white.shadow-xl')).not.toBeVisible();
+    expect(deliveryCreateRequests).toHaveLength(1);
+    expect(deliveryCreateRequests[0].key).toBeTruthy();
+    expect(deliveryCreateRequests[0].body.items).toEqual([{ saleItemId: 101, quantity: 2 }]);
+    expect(deliveryCreateRequests[0].body).not.toHaveProperty("deliveredQuantity");
   });
 
   test("F: Cancel Sale dialog shows confirmation message", async ({ page }) => {
@@ -821,7 +867,7 @@ test.describe("SaleDetailPage - Failure and recovery", () => {
     const dialog = page.locator('.rounded-xl.bg-white.shadow-xl');
     const confirmBtn = dialog.getByRole("button", { name: "Cancel Sale" });
     await confirmBtn.click();
-    const errorAlert = page.locator("text=Internal server error");
+    const errorAlert = page.getByText("We couldn't complete this action. Please try again. If the problem continues, contact the system administrator.", { exact: true });
     await expect(errorAlert).toBeVisible();
     await expect(dialog).not.toBeVisible();
   });

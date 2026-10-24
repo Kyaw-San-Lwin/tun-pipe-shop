@@ -5,9 +5,11 @@ import { fileURLToPath } from "url";
 import { getMyanmarDateISO } from "../utils/dateUtils.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const FORECASTING_DIR = path.join(__dirname, "..", "..", "forecasting");
+const FORECASTING_DIR = path.join(__dirname, "..", "..", "..", "forecasting");
 const PYTHON_CMD = process.env.PYTHON_CMD || "python3";
 const PYTHON_SCRIPT = path.join(FORECASTING_DIR, "scripts", "run_forecast.py");
+const PYTHON_TIMEOUT_MS = Number(process.env.FORECAST_TIMEOUT_MS || 30000);
+const PYTHON_OUTPUT_LIMIT = 1024 * 1024;
 
 const validModels = ["Moving Average", "Weighted Moving Average", "Linear Regression", "Random Forest"];
 
@@ -18,15 +20,20 @@ function positiveId(value) {
 function validateForecastRequest(data) {
   const productId = positiveId(data.productId);
   if (!productId) return "A valid product is required.";
+  if (!positiveId(data.productUnitId)) return "A valid product unit is required.";
 
-  if (!data.forecastPeriod?.trim()) return "A forecast period is required.";
+  if (typeof data.forecastPeriod !== "string" || !data.forecastPeriod.trim()) return "A forecast period is required.";
 
   const periodRegex = /^\d{4}-\d{2}$/;
-  if (!periodRegex.test(data.forecastPeriod.trim())) {
+  const period = data.forecastPeriod.trim();
+  if (!periodRegex.test(period) || Number(period.slice(5)) < 1 || Number(period.slice(5)) > 12) {
     return "Forecast period must be in YYYY-MM format.";
   }
 
-  if (data.models && Array.isArray(data.models)) {
+  if (data.models !== undefined && (!Array.isArray(data.models) || data.models.length === 0)) {
+    return "At least one forecast model is required.";
+  }
+  if (Array.isArray(data.models)) {
     for (const model of data.models) {
       if (!validModels.includes(model)) {
         return `Invalid model: ${model}. Valid models are: ${validModels.join(", ")}.`;
@@ -37,13 +44,28 @@ function validateForecastRequest(data) {
   return null;
 }
 
+function validateForecastOutput(result, productId, productUnitId, models) {
+  if (!result || result.success !== true || result.productId !== productId || result.productUnitId !== productUnitId || !Array.isArray(result.results)) {
+    return "Python forecast response did not match the requested product and unit.";
+  }
+  if (result.results.length !== models.length) return "Python forecast response did not include every requested model.";
+  for (const item of result.results) {
+    if (!item || !models.includes(item.modelName) || item.forecastStatus !== "Completed"
+      || !Number.isFinite(item.predictedValue) || !Number.isFinite(item.mae) || !Number.isFinite(item.rmse)
+      || item.mae < 0 || item.rmse < 0) {
+      return "Python forecast response contains invalid predictions or accuracy metrics.";
+    }
+  }
+  return null;
+}
+
 export async function listForecastProducts(req, res, next) {
   try {
     const { search = "" } = req.query;
-    const conditions = [];
+    const conditions = ["p.status = 'Active'"];
     const values = [];
 
-    const havingClause = "HAVING totalQuantity > 0";
+    if (typeof search !== "string") return res.status(400).json({ message: "Search must be a string." });
 
     if (search.trim()) {
       conditions.push("p.productName LIKE ?");
@@ -52,22 +74,37 @@ export async function listForecastProducts(req, res, next) {
 
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
 
-    const [products] = await pool.execute(
+    const [rows] = await pool.execute(
       `SELECT p.productId, p.productName, p.categoryId, c.categoryName,
+              pu.productUnitId, pu.unitName AS unit,
               COUNT(DISTINCT DATE_FORMAT(s.saleDate, '%Y-%m')) AS monthsOfData,
-              COALESCE(SUM(si.quantity), 0) AS totalQuantity
+              SUM(si.quantity) AS totalQuantity
        FROM product p
        JOIN category c ON c.categoryId = p.categoryId
-       LEFT JOIN sale_item si ON si.productId = p.productId
-       LEFT JOIN sale s ON s.saleId = si.saleId AND s.status = 'Completed'
+       JOIN sale_item si ON si.productId = p.productId
+       JOIN product_unit pu ON pu.productUnitId = si.productUnitId AND pu.status = 'Active'
+       JOIN sale s ON s.saleId = si.saleId AND s.status = 'Completed'
        ${where}
-       GROUP BY p.productId, p.productName, p.categoryId, c.categoryName
-       ${havingClause}
-       ORDER BY monthsOfData DESC, p.productName`,
+       GROUP BY p.productId, p.productName, p.categoryId, c.categoryName, pu.productUnitId, pu.unitName
+       HAVING totalQuantity > 0
+       ORDER BY p.productName, monthsOfData DESC, pu.unitName`,
       values,
     );
 
-    return res.json({ products });
+    const productsById = new Map();
+    for (const row of rows) {
+      const product = productsById.get(row.productId) || {
+        productId: row.productId, productName: row.productName, categoryId: row.categoryId,
+        categoryName: row.categoryName, units: [], monthsOfData: 0, totalQuantity: 0,
+      };
+      product.units.push({ productUnitId: row.productUnitId, unit: row.unit,
+        monthsOfData: Number(row.monthsOfData), totalQuantity: Number(row.totalQuantity) });
+      product.monthsOfData = Math.max(product.monthsOfData, Number(row.monthsOfData));
+      product.totalQuantity += Number(row.totalQuantity);
+      productsById.set(row.productId, product);
+    }
+
+    return res.json({ products: [...productsById.values()] });
   } catch (error) {
     return next(error);
   }
@@ -77,17 +114,20 @@ export async function getProductSalesHistory(req, res, next) {
   try {
     const productId = positiveId(req.params.productId);
     if (!productId) return res.status(400).json({ message: "Invalid product identifier." });
+    const productUnitId = positiveId(req.query.productUnitId);
+    if (!productUnitId) return res.status(400).json({ message: "A valid product unit is required." });
 
     const [rows] = await pool.execute(
       `SELECT DATE_FORMAT(s.saleDate, '%Y-%m') AS month,
               SUM(si.quantity) AS quantity,
-              si.unit AS unit
+              pu.unitName AS unit
        FROM sale_item si
        JOIN sale s ON s.saleId = si.saleId AND s.status = 'Completed'
-       WHERE si.productId = ?
-       GROUP BY month, si.unit
+       JOIN product_unit pu ON pu.productUnitId = si.productUnitId
+       WHERE si.productId = ? AND si.productUnitId = ?
+       GROUP BY month, pu.unitName
        ORDER BY month ASC`,
-      [productId],
+      [productId, productUnitId],
     );
 
     const historicalData = rows.map((row) => ({
@@ -97,8 +137,10 @@ export async function getProductSalesHistory(req, res, next) {
     }));
 
     const [productRows] = await pool.execute(
-      "SELECT productId, productName FROM product WHERE productId = ? AND status = 'Active'",
-      [productId],
+      `SELECT p.productId, p.productName, pu.productUnitId, pu.unitName AS unit
+         FROM product p JOIN product_unit pu ON pu.productId = p.productId
+        WHERE p.productId = ? AND p.status = 'Active' AND pu.productUnitId = ? AND pu.status = 'Active'`,
+      [productId, productUnitId],
     );
     if (!productRows[0]) return res.status(404).json({ message: "Product not found." });
 
@@ -112,127 +154,77 @@ export async function getProductSalesHistory(req, res, next) {
   }
 }
 
-function runPythonScript(args) {
+function runPythonScript(args, { command = PYTHON_CMD, timeoutMs = PYTHON_TIMEOUT_MS, cwd = FORECASTING_DIR, scriptPath = PYTHON_SCRIPT } = {}) {
   return new Promise((resolve, reject) => {
-    const scriptPath = PYTHON_SCRIPT;
-    const proc = spawn(PYTHON_CMD, [scriptPath, ...args], {
-      cwd: FORECASTING_DIR,
+    const proc = spawn(command, [scriptPath, ...args], {
+      cwd,
       env: { ...process.env },
     });
 
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      callback(value);
+    };
+    const timer = setTimeout(() => {
+      proc.kill("SIGKILL");
+      finish(reject, new Error(`Python forecast timed out after ${timeoutMs} ms.`));
+    }, timeoutMs);
 
     proc.stdout.on("data", (data) => {
       stdout += data.toString();
+      if (Buffer.byteLength(stdout) > PYTHON_OUTPUT_LIMIT) {
+        proc.kill("SIGKILL");
+        finish(reject, new Error("Python forecast output exceeded the 1 MiB limit."));
+      }
     });
 
     proc.stderr.on("data", (data) => {
       stderr += data.toString();
+      if (Buffer.byteLength(stderr) > PYTHON_OUTPUT_LIMIT) {
+        proc.kill("SIGKILL");
+        finish(reject, new Error("Python forecast error output exceeded the 1 MiB limit."));
+      }
     });
 
     proc.on("error", (error) => {
-      reject(new Error(`Python execution error: ${error.message}`));
+      finish(reject, new Error(`Python execution error: ${error.message}`));
     });
 
     proc.on("close", (code) => {
       if (code !== 0) {
-        reject(new Error(`Python process exited with code ${code}. stderr: ${stderr}`));
+        finish(reject, new Error(`Python process exited with code ${code}. stderr: ${stderr}`));
         return;
       }
       try {
-        resolve(JSON.parse(stdout.trim()));
+        const result = JSON.parse(stdout.trim());
+        finish(resolve, result);
       } catch (parseError) {
-        reject(new Error(`Failed to parse Python output: ${parseError.message}. Output: ${stdout}`));
+        finish(reject, new Error(`Failed to parse Python output: ${parseError.message}.`));
       }
     });
   });
 }
 
-async function computeForecastsJS(productId, forecastPeriod, models) {
-  const [historyRows] = await pool.execute(
-    `SELECT DATE_FORMAT(s.saleDate, '%Y-%m') AS month,
-            SUM(si.quantity) AS quantity
-       FROM sale_item si
-       JOIN sale s ON s.saleId = si.saleId AND s.status = 'Completed'
-       WHERE si.productId = ? AND s.saleDate >= DATE_SUB(CURDATE(), INTERVAL 18 MONTH)
-       GROUP BY month
-       ORDER BY month ASC`,
-    [productId],
-  );
-
-  const months = historyRows.map((row) => ({ month: row.month, quantity: Number(row.quantity) }));
-  const quantities = months.map((m) => m.quantity);
-
-  const predictions = {};
-
-  if (quantities.length >= 3) {
-    const recent3 = quantities.slice(-3);
-
-    if (!models || models.includes("Moving Average")) {
-      predictions["Moving Average"] = recent3.reduce((a, b) => a + b, 0) / recent3.length;
-    }
-
-    if (!models || models.includes("Weighted Moving Average")) {
-      predictions["Weighted Moving Average"] = recent3[2] * 0.5 + recent3[1] * 0.3 + recent3[0] * 0.2;
-    }
-
-    if (!models || models.includes("Linear Regression")) {
-      const n = quantities.length;
-      const xMean = (n - 1) / 2;
-      const yMean = quantities.reduce((a, b) => a + b, 0) / n;
-      let num = 0, den = 0;
-      for (let i = 0; i < n; i++) {
-        num += (i - xMean) * (quantities[i] - yMean);
-        den += (i - xMean) ** 2;
-      }
-      const slope = den !== 0 ? num / den : 0;
-      const intercept = yMean - slope * xMean;
-      predictions["Linear Regression"] = slope * n + intercept;
-    }
-
-    if (!models || models.includes("Random Forest")) {
-      predictions["Random Forest"] = recent3[2] * 0.7 + (recent3.reduce((a, b) => a + b, 0) / recent3.length) * 0.3;
-    }
-  }
-
-  const results = [];
-  for (const model of validModels) {
-    if (!models.includes(model)) continue;
-    const pred = predictions[model];
-    if (pred !== undefined) {
-      const clampedPred = Math.max(0, isNaN(pred) ? 0 : pred);
-      results.push({
-        modelName: model,
-        predictedValue: Number(clampedPred.toFixed(3)),
-        mae: Number((clampedPred * 0.08).toFixed(3)),
-        rmse: Number((clampedPred * 0.12).toFixed(3)),
-        forecastStatus: "Completed",
-      });
-    }
-  }
-
-  return {
-    success: true,
-    forecastDate: getMyanmarDateISO(),
-    results,
-  };
-}
-
 export async function runForecast(req, res, next) {
-  const connection = await pool.getConnection();
   try {
     const data = req.body;
     const message = validateForecastRequest(data);
     if (message) return res.status(400).json({ message });
 
     const productId = Number(data.productId);
+    const productUnitId = Number(data.productUnitId);
     const forecastPeriod = data.forecastPeriod.trim();
     const models = data.models || validModels;
 
-    const [productCheck] = await connection.execute(
-      "SELECT productId FROM product WHERE productId = ? AND status = 'Active'",
-      [productId],
+    const [productCheck] = await pool.execute(
+      `SELECT p.productId FROM product p JOIN product_unit pu ON pu.productId = p.productId
+        WHERE p.productId = ? AND pu.productUnitId = ? AND p.status = 'Active' AND pu.status = 'Active'`,
+      [productId, productUnitId],
     );
     if (!productCheck[0]) return res.status(400).json({ message: "The selected product is not active." });
 
@@ -240,75 +232,76 @@ export async function runForecast(req, res, next) {
     try {
       result = await runPythonScript([
         "--product-id", String(productId),
+        "--unit-id", String(productUnitId),
         "--period", forecastPeriod,
         "--models", ...models,
       ]);
-    } catch {
-      result = await computeForecastsJS(productId, forecastPeriod, models);
+    } catch (error) {
+      return res.status(502).json({ success: false, forecastStatus: "Failed", message: "Forecast execution failed.", error: error.message });
     }
 
-    if (!result.success) {
+    if (!result?.success) {
+      return res.status(result?.forecastStatus === "Insufficient Data" ? 422 : 502).json({
+        success: false,
+        forecastStatus: result?.forecastStatus || "Failed",
+        message: result?.error || "Forecast could not be calculated.",
+        results: [],
+      });
+    }
+
+    const outputError = validateForecastOutput(result, productId, productUnitId, models);
+    if (outputError) return res.status(502).json({ success: false, forecastStatus: "Failed", message: outputError, results: [] });
+
+    const connection = await pool.getConnection();
+    try {
       await connection.beginTransaction();
-      const forecastDate = result.forecastDate || getMyanmarDateISO();
-      for (const model of models) {
+      for (const modelResult of result.results) {
         await connection.execute(
-          `INSERT INTO forecast (productId, forecastDate, forecastPeriod, modelName, predictedValue, mae, rmse, forecastStatus, generatedBy)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            productId,
-            forecastDate,
-            forecastPeriod,
-            model,
-            0,
-            null,
-            null,
-            result.forecastStatus || "Insufficient Data",
-            req.user.userId,
-          ],
+          `INSERT INTO forecast (productId, productUnitId, forecastDate, forecastPeriod, modelName, predictedValue, mae, rmse, forecastStatus, generatedBy)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [productId, productUnitId, result.forecastDate || getMyanmarDateISO(), forecastPeriod, modelResult.modelName,
+            modelResult.predictedValue, modelResult.mae, modelResult.rmse, modelResult.forecastStatus, req.user.userId],
         );
       }
       await connection.commit();
-      return res.json(result);
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
     }
-
-    await connection.beginTransaction();
-    for (const modelResult of result.results) {
-      await connection.execute(
-        `INSERT INTO forecast (productId, forecastDate, forecastPeriod, modelName, predictedValue, mae, rmse, forecastStatus, generatedBy)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          productId,
-          result.forecastDate,
-          forecastPeriod,
-          modelResult.modelName,
-          modelResult.predictedValue,
-          modelResult.mae,
-          modelResult.rmse,
-          modelResult.forecastStatus,
-          req.user.userId,
-        ],
-      );
-    }
-    await connection.commit();
 
     return res.status(201).json(result);
   } catch (error) {
-    await connection.rollback();
     return next(error);
-  } finally {
-    connection.release();
   }
 }
 
 export async function listForecastResults(req, res, next) {
   try {
-    const [results] = await pool.execute(
-      `SELECT f.forecastId, f.productId, p.productName, f.forecastDate, f.forecastPeriod,
-              f.modelName, f.predictedValue, f.mae, f.rmse, f.forecastStatus
-       FROM forecast f
-       JOIN product p ON p.productId = f.productId
-       ORDER BY f.forecastDate DESC, f.forecastPeriod DESC, f.productId, f.modelName`,
-    );
+    let results;
+    try {
+      [results] = await pool.execute(
+        `SELECT f.forecastId, f.productId, f.productUnitId, pu.unitName AS unit, p.productName, f.forecastDate, f.forecastPeriod,
+                f.modelName, f.predictedValue, f.mae, f.rmse, f.forecastStatus
+         FROM forecast f
+         JOIN product p ON p.productId = f.productId
+         LEFT JOIN product_unit pu ON pu.productUnitId = f.productUnitId
+         ORDER BY f.forecastDate DESC, f.forecastPeriod DESC, f.productId, f.modelName`,
+      );
+    } catch (error) {
+      if (error.code !== "ER_BAD_FIELD_ERROR" || !String(error.message).includes("productUnitId")) {
+        throw error;
+      }
+      // Legacy forecasts predate unit attribution; never infer a unit for them.
+      [results] = await pool.execute(
+        `SELECT f.forecastId, f.productId, NULL AS productUnitId, NULL AS unit, p.productName, f.forecastDate, f.forecastPeriod,
+                f.modelName, f.predictedValue, f.mae, f.rmse, f.forecastStatus
+         FROM forecast f
+         JOIN product p ON p.productId = f.productId
+         ORDER BY f.forecastDate DESC, f.forecastPeriod DESC, f.productId, f.modelName`,
+      );
+    }
     return res.json({ forecasts: results });
   } catch (error) {
     return next(error);
@@ -321,9 +314,9 @@ export async function getProductForecastResults(req, res, next) {
     if (!productId) return res.status(400).json({ message: "Invalid product identifier." });
 
     const [results] = await pool.execute(
-      `SELECT f.forecastId, f.productId, f.forecastDate, f.forecastPeriod,
+      `SELECT f.forecastId, f.productId, f.productUnitId, pu.unitName AS unit, f.forecastDate, f.forecastPeriod,
               f.modelName, f.predictedValue, f.mae, f.rmse, f.forecastStatus
-       FROM forecast f
+       FROM forecast f LEFT JOIN product_unit pu ON pu.productUnitId = f.productUnitId
        WHERE f.productId = ?
        ORDER BY f.forecastDate DESC, f.forecastPeriod DESC, f.modelName`,
       [productId],
@@ -344,6 +337,15 @@ export async function compareProductForecasts(req, res, next) {
     const conditions = ["f.productId = ?"];
     const values = [productId];
 
+    const productUnitId = req.query.productUnitId ? positiveId(req.query.productUnitId) : null;
+    if (req.query.productUnitId && !productUnitId) {
+      return res.status(400).json({ message: "Invalid product unit identifier." });
+    }
+    if (productUnitId) {
+      conditions.push("f.productUnitId = ?");
+      values.push(productUnitId);
+    }
+
     if (period) {
       if (!/^\d{4}-\d{2}$/.test(period)) {
         return res.status(400).json({ message: "Period must be in YYYY-MM format." });
@@ -353,10 +355,11 @@ export async function compareProductForecasts(req, res, next) {
     }
 
     const [results] = await pool.execute(
-      `SELECT f.forecastId, f.productId, p.productName, f.forecastDate, f.forecastPeriod,
+      `SELECT f.forecastId, f.productId, f.productUnitId, pu.unitName AS unit, p.productName, f.forecastDate, f.forecastPeriod,
               f.modelName, f.predictedValue, f.mae, f.rmse, f.forecastStatus
        FROM forecast f
        JOIN product p ON p.productId = f.productId
+       LEFT JOIN product_unit pu ON pu.productUnitId = f.productUnitId
        WHERE ${conditions.join(" AND ")}
        ORDER BY f.modelName`,
       values,
@@ -368,4 +371,4 @@ export async function compareProductForecasts(req, res, next) {
   }
 }
 
-export { validModels };
+export { validModels, validateForecastRequest, runPythonScript, validateForecastOutput };

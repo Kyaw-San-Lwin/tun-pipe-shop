@@ -162,14 +162,21 @@ export function computePaymentStatusFromBalance(balance) {
   return "Outstanding";
 }
 
-export function computeDeliveryStatus(deliveries) {
-  if (!Array.isArray(deliveries) || deliveries.length === 0)
-    return "Not Assigned";
-  const statuses = deliveries.map((d) => d.status);
-  if (statuses.every((s) => s === "Delivered")) return "Delivered";
-  if (statuses.some((s) => s === "Failed")) return "Failed";
-  if (statuses.some((s) => s === "In Transit")) return "In Transit";
-  return "Pending";
+export function computeDeliveryStatus(deliveries, lineSummary = null) {
+  if (lineSummary?.deliveryStatus) return lineSummary.deliveryStatus;
+  if (Number(lineSummary?.legacyUnallocatedQuantity || 0) > 0) return "Legacy deliveries unallocated";
+  const lines = lineSummary?.lines;
+  if (Array.isArray(lines) && lines.length > 0) {
+    if (lines.every((line) => parseNumber(line.deliveredQuantity) >= parseNumber(line.orderedQuantity))) return "Delivered";
+    if (lines.some((line) => parseNumber(line.deliveredQuantity) > 0)) return "Partially Delivered";
+  }
+  if (!Array.isArray(deliveries) || deliveries.length === 0) return "Not Assigned";
+  if (!Array.isArray(lines) && deliveries.every((delivery) => delivery.status === "Delivered")) return "Delivered";
+  const activeStatuses = deliveries.filter((delivery) => delivery.status !== "Failed").map((delivery) => delivery.status);
+  if (activeStatuses.includes("In Transit")) return "In Transit";
+  if (activeStatuses.includes("Pending")) return "Pending";
+  if (deliveries.some((delivery) => delivery.status === "Failed")) return "Failed";
+  return "Not Assigned";
 }
 
 export function formatSaleReference(saleId, saleType) {

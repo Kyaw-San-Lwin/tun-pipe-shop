@@ -17,6 +17,7 @@ export default function SaleDetailPage() {
   const { id } = useParams();
   const paymentKeyRef = useRef(null);
   const returnKeyRef = useRef(null);
+  const deliveryKeyRef = useRef(null);
 
   const [sale, setSale] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -24,6 +25,7 @@ export default function SaleDetailPage() {
   const [activeTab, setActiveTab] = useState("Overview");
   const [payments, setPayments] = useState([]);
   const [deliveries, setDeliveries] = useState([]);
+  const [deliveryLineSummary, setDeliveryLineSummary] = useState(null);
   const [returns, setReturns] = useState([]);
   const [outstanding, setOutstanding] = useState(null);
   const [paymentsLoading, setPaymentsLoading] = useState(true);
@@ -35,6 +37,7 @@ export default function SaleDetailPage() {
   const [deliveryLoading, setDeliveryLoading] = useState(false);
   const [deliveryError, setDeliveryError] = useState("");
   const [delivery, setDelivery] = useState({ deliveryAddress: "", vehicleType: "", deliverBy: "", deliveredQuantity: "", trackingNumber: "", carrier: "" });
+  const [deliveryQuantities, setDeliveryQuantities] = useState({});
   const [procurementOpen, setProcurementOpen] = useState(false);
   const [procurementItem, setProcurementItem] = useState(null);
   const [procurementLoading, setProcurementLoading] = useState(false);
@@ -98,10 +101,19 @@ export default function SaleDetailPage() {
           }
         }
         try {
-          const deliveryData = await apiRequest("/deliveries");
-          if (active) setDeliveries((deliveryData.deliveries || []).filter((delivery) => Number(delivery.saleId) === Number(loaded.saleId)));
+          const [deliveryData, lineSummary] = await Promise.all([
+            apiRequest(`/deliveries?saleId=${loaded.saleId}`),
+            apiRequest(`/deliveries/sales/${loaded.saleId}/lines`),
+          ]);
+          if (active) {
+            setDeliveries(deliveryData.deliveries || []);
+            setDeliveryLineSummary(lineSummary);
+          }
         } catch {
-          if (active) setDeliveries([]);
+          if (active) {
+            setDeliveries([]);
+            setDeliveryLineSummary(null);
+          }
         }
         try {
           const returnData = await apiRequest("/sales-returns");
@@ -127,9 +139,8 @@ export default function SaleDetailPage() {
   const paymentStatus = sale?.customerId
     ? outstanding !== null ? computePaymentStatusFromBalance(outstanding) : "Pending"
     : "Paid";
-  const deliveryStatus = computeDeliveryStatus(deliveries);
+  const deliveryStatus = computeDeliveryStatus(deliveries, deliveryLineSummary);
   const items = sale?.items || [];
-  const plannedDeliveryQuantity = items.reduce((sum, item) => sum + parseNumber(item.quantity), 0);
 
   async function cancelSale() {
     setCancelLoading(true);
@@ -154,8 +165,14 @@ export default function SaleDetailPage() {
       trackingNumber: "",
       carrier: "",
     });
+    setDeliveryQuantities(Object.fromEntries((deliveryLineSummary?.lines || []).map((line) => [line.saleItemId, ""])));
     setDeliveryError("");
     setDeliveryOpen(true);
+  }
+
+  function closeDeliveryModal() {
+    clearCheckoutIdempotencyKey(deliveryKeyRef, `delivery-create-${sale?.saleId}`);
+    setDeliveryOpen(false);
   }
 
   async function createDelivery() {
@@ -164,26 +181,42 @@ export default function SaleDetailPage() {
       return;
     }
     if (!delivery.deliverBy) {
-      setDeliveryError("Please enter who will deliver this order.");
+      setDeliveryError("Please enter a scheduled delivery time.");
+      return;
+    }
+    const shipmentItems = (deliveryLineSummary?.lines || []).map((line) => ({
+      saleItemId: Number(line.saleItemId),
+      quantity: parseNumber(deliveryQuantities[line.saleItemId]) || 0,
+    })).filter((line) => line.quantity > 0);
+    if (!shipmentItems.length) {
+      setDeliveryError("Enter a quantity for at least one sale line.");
+      return;
+    }
+    if (Number(deliveryLineSummary?.legacyUnallocatedQuantity || 0) > 0) {
+      setDeliveryError("This order has unallocated legacy delivery quantities. Reconcile its historical deliveries before adding line-level quantities.");
       return;
     }
     setDeliveryLoading(true);
     setDeliveryError("");
     try {
+      const payload = {
+        saleId: sale.saleId,
+        deliveryAddress: (delivery.deliveryAddress || sale.shippingAddress || "").trim(),
+        status: "Pending",
+        items: shipmentItems,
+        vehicleType: delivery.vehicleType || null,
+        deliverBy: delivery.deliverBy || null,
+        trackingNumber: delivery.trackingNumber || null,
+        carrier: delivery.carrier || null,
+      };
+      const scope = `delivery-create-${sale.saleId}`;
+      const idempotencyKey = checkoutIdempotencyKey(deliveryKeyRef, payload, scope);
       await apiRequest("/deliveries", {
         method: "POST",
-        body: JSON.stringify({
-          saleId: sale.saleId,
-          deliveryAddress: (delivery.deliveryAddress || sale.shippingAddress || "").trim(),
-          deliveredQuantity: parseNumber(delivery.deliveredQuantity) || 0,
-          status: "Pending",
-          trackingNumber: delivery.trackingNumber || null,
-          carrier: delivery.carrier || null,
-          vehicleType: delivery.vehicleType || null,
-          deliverBy: delivery.deliverBy || null,
-          deliveryDate: new Date().toISOString().slice(0, 19).replace('T', ' '),
-        }),
+        headers: { "Idempotency-Key": idempotencyKey },
+        body: JSON.stringify(payload),
       });
+      clearCheckoutIdempotencyKey(deliveryKeyRef, scope);
       setDeliveryOpen(false);
       setRefreshKey((previous) => previous + 1);
     } catch (requestError) {
@@ -686,6 +719,7 @@ export default function SaleDetailPage() {
               <tr>
                 <th className="px-3 py-2">Tracking</th>
                 <th className="px-3 py-2">Carrier</th>
+                <th className="px-3 py-2">Products and quantities</th>
                 <th className="px-3 py-2">Date</th>
                 <th className="px-3 py-2">Status</th>
               </tr>
@@ -695,6 +729,13 @@ export default function SaleDetailPage() {
                 <tr key={delivery.deliveryId}>
                   <td className="px-3 py-2">{delivery.trackingNumber || "—"}</td>
                   <td className="px-3 py-2">{delivery.carrier || "—"}</td>
+                  <td className="px-3 py-2">
+                    {delivery.legacyUnallocated ? (
+                      <span className="text-amber-700">Unallocated legacy quantity: {delivery.deliveredQuantity} (unit and product unknown)</span>
+                    ) : delivery.lineItems.map((line) => (
+                      <div key={line.deliveryItemId}>{line.productName}: {line.quantity} {line.unit}</div>
+                    ))}
+                  </td>
                   <td className="px-3 py-2">{formatDate(delivery.deliveryDate)}</td>
                   <td className="px-3 py-2"><StatusBadge status={delivery.status} type="delivery" /></td>
                 </tr>
@@ -856,22 +897,48 @@ export default function SaleDetailPage() {
 
       <Modal
         isOpen={deliveryOpen}
-        onClose={() => setDeliveryOpen(false)}
+        onClose={closeDeliveryModal}
         title="New Delivery"
         size="md"
         actions={
           <>
-            <Button variant="secondary" size="sm" onClick={() => setDeliveryOpen(false)} disabled={deliveryLoading}>Cancel</Button>
-            <Button variant="primary" size="sm" onClick={createDelivery} disabled={deliveryLoading}>
+            <Button variant="secondary" size="sm" onClick={closeDeliveryModal} disabled={deliveryLoading}>Cancel</Button>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={createDelivery}
+              disabled={deliveryLoading || Number(deliveryLineSummary?.legacyUnallocatedQuantity || 0) > 0 || !Object.values(deliveryQuantities).some((quantity) => parseNumber(quantity) > 0)}
+            >
               {deliveryLoading ? "Creating..." : "Create"}
             </Button>
           </>
         }
       >
         <div className="space-y-3">
-          <div className="rounded-lg bg-slate-50 p-3 text-sm">
-            <p className="text-slate-600">Planned quantity</p>
-            <p className="font-medium">{formatNumber(plannedDeliveryQuantity)} {items[0]?.unit || "units"}</p>
+          {Number(deliveryLineSummary?.legacyUnallocatedQuantity || 0) > 0 && (
+            <Alert type="warning">This order has {deliveryLineSummary.legacyUnallocatedQuantity} unallocated legacy delivery quantity. Line-level delivery is blocked until its history is reviewed.</Alert>
+          )}
+          <div className="space-y-2">
+            <p className="text-sm font-medium text-slate-700">Quantities by product and unit</p>
+            {(deliveryLineSummary?.lines || []).map((line) => (
+              <div key={line.saleItemId} className="grid gap-2 rounded-lg border border-slate-200 p-3 sm:grid-cols-[1fr_10rem] sm:items-center">
+                <div className="text-sm">
+                  <p className="font-medium">{line.productName} ({line.unit})</p>
+                  <p className="text-slate-600">Ordered {formatNumber(line.orderedQuantity)} · delivered {formatNumber(line.deliveredQuantity)} · reserved {formatNumber(line.reservedQuantity - line.deliveredQuantity)} · remaining {formatNumber(line.remainingQuantity)} {line.unit}</p>
+                </div>
+                <Input
+                  label={`Quantity (${line.unit})`}
+                  type="number"
+                  min="0"
+                  max={line.remainingQuantity}
+                  step="0.001"
+                  value={deliveryQuantities[line.saleItemId] || ""}
+                  disabled={Number(deliveryLineSummary?.legacyUnallocatedQuantity || 0) > 0 || line.remainingQuantity <= 0}
+                  onChange={(event) => setDeliveryQuantities((current) => ({ ...current, [line.saleItemId]: event.target.value }))}
+                  containerClassName="mb-0"
+                />
+              </div>
+            ))}
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
             <Input
@@ -890,22 +957,13 @@ export default function SaleDetailPage() {
             />
           </div>
           <Input
-            label="Deliver By"
+            label="Scheduled delivery time"
+            type="datetime-local"
             value={delivery.deliverBy}
             onChange={(event) => setDelivery((previous) => ({ ...previous, deliverBy: event.target.value }))}
-            placeholder="Name of the delivery person"
             containerClassName="mb-0"
           />
           <div className="grid gap-3 sm:grid-cols-2">
-            <Input
-              label="Delivered Quantity"
-              type="number"
-              min={0}
-              value={delivery.deliveredQuantity}
-              onChange={(event) => setDelivery((previous) => ({ ...previous, deliveredQuantity: event.target.value }))}
-              containerClassName="mb-0"
-              helperText={`Planned: ${formatNumber(plannedDeliveryQuantity)}`}
-            />
             <Input
               label="Carrier"
               value={delivery.carrier}
@@ -942,6 +1000,7 @@ export default function SaleDetailPage() {
         <div className="space-y-3">
           <p className="text-sm text-slate-600">Quantity to procure for this line item:</p>
           <Input
+            label="Quantity to procure"
             type="number"
             min={1}
             value={procurementQuantity}
@@ -1013,6 +1072,7 @@ export default function SaleDetailPage() {
                           type="number"
                           min={0}
                           max={item.returnable}
+                          aria-label={`Return quantity for ${item.productName || `product ${item.productId}`}`}
                           value={item.returnQty}
                           onChange={(event) => {
                             const value = parseNumber(event.target.value);
@@ -1144,6 +1204,7 @@ export default function SaleDetailPage() {
                     type="number"
                     min={0}
                     max={Math.min(parseNumber(w.quantity), fulfilItem.remaining)}
+                    aria-label={`Quantity to fulfil from ${w.warehouseName}`}
                     value={fulfilAllocations[w.warehouseId] || 0}
                     onChange={(event) => updateFulfilAllocation(w.warehouseId, event.target.value)}
                     containerClassName="mb-0 w-full sm:w-28"

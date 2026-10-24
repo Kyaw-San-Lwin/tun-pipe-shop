@@ -28,7 +28,9 @@ export async function fulfilSaleItem(connection, { saleItemId, productId, produc
   }
 
   const [items] = await connection.execute(
-    `SELECT si.saleItemId, si.saleId, si.quantity, si.fulfilledQuantity, s.status, s.fulfilmentStatus
+    `SELECT si.saleItemId, si.saleId, si.quantity, si.fulfilledQuantity,
+            si.inventoryUnitId, si.inventoryUnitsPerUnit, si.inventoryQuantity,
+            s.status, s.fulfilmentStatus
      FROM sale_item si
      JOIN sale s ON s.saleId = si.saleId
      WHERE si.saleItemId = ? AND si.productId = ? AND si.productUnitId = ?
@@ -45,8 +47,16 @@ export async function fulfilSaleItem(connection, { saleItemId, productId, produc
     throw fulfilmentValidationError(`Only ${remaining} more pieces can be fulfilled for this item.`);
   }
 
-  const record = await findInventoryRecord(connection, productId, productUnitId, warehouseId);
-  if (!record || Number(record.quantity) < qty) {
+  const inventoryUnitId = Number(item.inventoryUnitId) || Number(productUnitId);
+  const factor = Number(item.inventoryUnitsPerUnit) || 1;
+  const stockQuantity = item.inventoryQuantity == null
+    ? qty
+    : Math.round(qty * factor * 1000) / 1000;
+  if (item.inventoryQuantity != null && Math.abs(qty * factor - stockQuantity) > 1e-9) {
+    throw fulfilmentValidationError("This unit conversion cannot be represented at the inventory system's 0.001-unit precision.");
+  }
+  const record = await findInventoryRecord(connection, productId, inventoryUnitId, warehouseId);
+  if (!record || Number(record.quantity) < stockQuantity) {
     throw fulfilmentValidationError(`Insufficient stock in the selected warehouse. Available: ${record ? Number(record.quantity) : 0}.`);
   }
 
@@ -55,6 +65,9 @@ export async function fulfilSaleItem(connection, { saleItemId, productId, produc
     productUnitId,
     warehouseId,
     quantity: qty,
+    inventoryUnitId,
+    inventoryUnitsPerUnit: factor,
+    inventoryQuantity: stockQuantity,
     movementType: "Sale",
     reason: reason || `Fulfilment for sale #${item.saleId}`,
     createdBy,
