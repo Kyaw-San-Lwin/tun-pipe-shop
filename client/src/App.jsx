@@ -1,35 +1,35 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Navigate, Outlet, Route, Routes, useNavigate } from "react-router-dom";
 import { apiRequest } from "./api/client";
-import LoginPage from "./pages/LoginPage";
-import ProductsPage from "./pages/ProductsPage";
-import ProductDetailsPage from "./pages/ProductDetailsPage";
-import DashboardPage from "./pages/DashboardPage";
-import WarehousesPage from "./pages/WarehousesPage";
-import WarehouseDetailPage from "./pages/WarehouseDetailPage";
-import InventoryPage from "./pages/InventoryPage";
-import InventoryDetailPage from "./pages/InventoryDetailPage";
-import SalesPage from "./pages/SalesPage";
-import RetailSalesPage from "./pages/RetailSalesPage";
-import RetailSalesListPage from "./pages/RetailSalesListPage";
-import WholesaleOrdersPage from "./pages/WholesaleOrdersPage";
-import WholesaleOrderPage from "./pages/WholesaleOrderPage";
-import SaleDetailPage from "./pages/SaleDetailPage";
-import GoodsReceivingPage from "./pages/GoodsReceivingPage";
-import PaymentsPage from "./pages/PaymentsPage";
-import SalesReturnsPage from "./pages/SalesReturnsPage";
-import DeliveriesPage from "./pages/DeliveriesPage";
-import MaterialIssuesPage from "./pages/MaterialIssuesPage";
-import ExternalProcurementsPage from "./pages/ExternalProcurementsPage";
-import CategoriesPage from "./pages/CategoriesPage";
-import CustomersPage from "./pages/CustomersPage";
-import CustomerProfilePage from "./pages/CustomerProfilePage";
-import SuppliersPage from "./pages/SuppliersPage";
-import UsersPage from "./pages/UsersPage";
-import ProductSearchPage from "./pages/ProductSearchPage";
-import ForecastingPage from "./pages/ForecastingPage";
-import ReportsPage from "./pages/ReportsPage";
-import MyProfilePage from "./pages/MyProfilePage";
+const LoginPage = lazy(() => import("./pages/LoginPage"));
+const ProductsPage = lazy(() => import("./pages/ProductsPage"));
+const ProductDetailsPage = lazy(() => import("./pages/ProductDetailsPage"));
+const DashboardPage = lazy(() => import("./pages/DashboardPage"));
+const WarehousesPage = lazy(() => import("./pages/WarehousesPage"));
+const WarehouseDetailPage = lazy(() => import("./pages/WarehouseDetailPage"));
+const InventoryPage = lazy(() => import("./pages/InventoryPage"));
+const InventoryDetailPage = lazy(() => import("./pages/InventoryDetailPage"));
+const SalesPage = lazy(() => import("./pages/SalesPage"));
+const RetailSalesPage = lazy(() => import("./pages/RetailSalesPage"));
+const RetailSalesListPage = lazy(() => import("./pages/RetailSalesListPage"));
+const WholesaleOrdersPage = lazy(() => import("./pages/WholesaleOrdersPage"));
+const WholesaleOrderPage = lazy(() => import("./pages/WholesaleOrderPage"));
+const SaleDetailPage = lazy(() => import("./pages/SaleDetailPage"));
+const GoodsReceivingPage = lazy(() => import("./pages/GoodsReceivingPage"));
+const PaymentsPage = lazy(() => import("./pages/PaymentsPage"));
+const SalesReturnsPage = lazy(() => import("./pages/SalesReturnsPage"));
+const DeliveriesPage = lazy(() => import("./pages/DeliveriesPage"));
+const MaterialIssuesPage = lazy(() => import("./pages/MaterialIssuesPage"));
+const ExternalProcurementsPage = lazy(() => import("./pages/ExternalProcurementsPage"));
+const CategoriesPage = lazy(() => import("./pages/CategoriesPage"));
+const CustomersPage = lazy(() => import("./pages/CustomersPage"));
+const CustomerProfilePage = lazy(() => import("./pages/CustomerProfilePage"));
+const SuppliersPage = lazy(() => import("./pages/SuppliersPage"));
+const UsersPage = lazy(() => import("./pages/UsersPage"));
+const ProductSearchPage = lazy(() => import("./pages/ProductSearchPage"));
+const ForecastingPage = lazy(() => import("./pages/ForecastingPage"));
+const ReportsPage = lazy(() => import("./pages/ReportsPage"));
+const MyProfilePage = lazy(() => import("./pages/MyProfilePage"));
 import { AppLayout } from "./components/layout";
 
 function getAuthUser() {
@@ -124,53 +124,55 @@ function AuthenticatedLayout() {
 
 export default function App() {
   return (
-    <Routes>
-      <Route path="/login" element={<LoginPage />} />
-      <Route element={<RequireAuth />}>
-        <Route element={<AuthenticatedLayout />}>
-          <Route path="/" element={<DashboardPage />} />
-          <Route path="/profile" element={<MyProfilePage />} />
-          <Route path="/categories" element={<CategoriesPage />} />
-          <Route path="/products" element={<ProductsPage />} />
-          <Route path="/products/:id" element={<ProductDetailsPage />} />
-          <Route path="/product-search" element={<ProductSearchPage />} />
-          <Route path="/customers" element={<CustomersPage />} />
-          <Route path="/customers/:id" element={<CustomerProfilePage />} />
-          <Route path="/suppliers" element={<SuppliersPage />} />
-          <Route path="/warehouses" element={<WarehousesPage />} />
-          <Route path="/warehouses/:id" element={<WarehouseDetailPage />} />
-          <Route path="/warehouses/:id/inventory" element={<WarehousesPage />} />
-          <Route path="/inventory" element={<InventoryPage />} />
-          <Route path="/inventory/product" element={<Navigate to="/inventory" replace />} />
-          <Route path="/inventory/product/:productId" element={<InventoryDetailPage />} />
-          <Route path="/sales" element={<SalesPage />} />
-          <Route path="/sales/retail" element={<RetailSalesListPage />} />
-          <Route path="/sales/retail/new" element={<RetailSalesPage />} />
-          <Route path="/sales/wholesale" element={<WholesaleOrdersPage />} />
-          <Route path="/sales/wholesale/new" element={<WholesaleOrderPage />} />
-          <Route path="/sales/:type/:id" element={<SaleDetailPage />} />
-          <Route path="/payments" element={<PaymentsPage />} />
-          <Route path="/sales-returns" element={<SalesReturnsPage />} />
-          <Route path="/deliveries" element={<DeliveriesPage />} />
-          <Route path="/material-issues" element={<MaterialIssuesPage />} />
-          <Route element={<RequireOwner />}>
-            <Route path="/external-procurements" element={<ExternalProcurementsPage />} />
-          </Route>
-          <Route element={<RequireOwner />}>
-            <Route path="/users" element={<UsersPage />} />
-          </Route>
-          <Route element={<RequireOwner />}>
-            <Route path="/forecasting" element={<ForecastingPage />} />
-          </Route>
-          <Route element={<RequireOwner />}>
-            <Route path="/reports" element={<ReportsPage />} />
-          </Route>
-          <Route element={<RequireOwner />}>
-            <Route path="/goods-receiving" element={<GoodsReceivingPage />} />
+    <Suspense fallback={<div role="status" className="p-6 text-slate-600">Loading page…</div>}>
+      <Routes>
+        <Route path="/login" element={<LoginPage />} />
+        <Route element={<RequireAuth />}>
+          <Route element={<AuthenticatedLayout />}>
+            <Route path="/" element={<DashboardPage />} />
+            <Route path="/profile" element={<MyProfilePage />} />
+            <Route path="/categories" element={<CategoriesPage />} />
+            <Route path="/products" element={<ProductsPage />} />
+            <Route path="/products/:id" element={<ProductDetailsPage />} />
+            <Route path="/product-search" element={<ProductSearchPage />} />
+            <Route path="/customers" element={<CustomersPage />} />
+            <Route path="/customers/:id" element={<CustomerProfilePage />} />
+            <Route path="/suppliers" element={<SuppliersPage />} />
+            <Route path="/warehouses" element={<WarehousesPage />} />
+            <Route path="/warehouses/:id" element={<WarehouseDetailPage />} />
+            <Route path="/warehouses/:id/inventory" element={<WarehousesPage />} />
+            <Route path="/inventory" element={<InventoryPage />} />
+            <Route path="/inventory/product" element={<Navigate to="/inventory" replace />} />
+            <Route path="/inventory/product/:productId" element={<InventoryDetailPage />} />
+            <Route path="/sales" element={<SalesPage />} />
+            <Route path="/sales/retail" element={<RetailSalesListPage />} />
+            <Route path="/sales/retail/new" element={<RetailSalesPage />} />
+            <Route path="/sales/wholesale" element={<WholesaleOrdersPage />} />
+            <Route path="/sales/wholesale/new" element={<WholesaleOrderPage />} />
+            <Route path="/sales/:type/:id" element={<SaleDetailPage />} />
+            <Route path="/payments" element={<PaymentsPage />} />
+            <Route path="/sales-returns" element={<SalesReturnsPage />} />
+            <Route path="/deliveries" element={<DeliveriesPage />} />
+            <Route path="/material-issues" element={<MaterialIssuesPage />} />
+            <Route element={<RequireOwner />}>
+              <Route path="/external-procurements" element={<ExternalProcurementsPage />} />
+            </Route>
+            <Route element={<RequireOwner />}>
+              <Route path="/users" element={<UsersPage />} />
+            </Route>
+            <Route element={<RequireOwner />}>
+              <Route path="/forecasting" element={<ForecastingPage />} />
+            </Route>
+            <Route element={<RequireOwner />}>
+              <Route path="/reports" element={<ReportsPage />} />
+            </Route>
+            <Route element={<RequireOwner />}>
+              <Route path="/goods-receiving" element={<GoodsReceivingPage />} />
+            </Route>
           </Route>
         </Route>
-      </Route>
-      <Route path="*" element={<Navigate to="/login" replace />} />
-    </Routes>
+        <Route path="*" element={<Navigate to="/login" replace />} />
+      </Routes>
+    </Suspense>
   );
 }
