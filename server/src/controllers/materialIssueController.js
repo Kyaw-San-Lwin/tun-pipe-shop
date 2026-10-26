@@ -424,7 +424,8 @@ export async function updateMaterialIssueStatus(req, res, next) {
   const connection = await pool.getConnection();
   try {
     await requireCurrentIssueSchema(connection);
-    if (req.body.status !== "Issued") return res.status(400).json({ message: "Only Pending issues can be confirmed as Issued. Use the return endpoint to close an issue." });
+    const requestedStatus = req.body?.status ?? "Issued";
+    if (requestedStatus !== "Issued") return res.status(400).json({ message: "Only Pending issues can be confirmed as Issued. Use the return endpoint to close an issue." });
     await connection.beginTransaction();
     const key = req.get("Idempotency-Key");
     const claim = await claimPaymentRequest(connection, {
