@@ -255,7 +255,10 @@ export async function getSale(req, res, next) {
 }
 
 export async function createSale(req, res, next) {
-  let connection;
+
+  // Collect any non‑fatal stock‑shortage warnings for wholesale orders
+  const warnings = [];
+
   try {
     const data = {
       ...req.body,

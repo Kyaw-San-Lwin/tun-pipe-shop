@@ -2,8 +2,9 @@ import "dotenv/config";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import pool from "../config/db.js";
+import { verifyTrustedTarget } from "./verifyTrustedTarget.js";
+import { assertNonProductionMigrationTarget } from "./migrationTarget.js";
 
-const supportedDatabases = new Set(["tun_pipe_shop", "tun_pipe_shop_test"]);
 const expectedIdentityTypes = [
   ["sale", "saleId"],
   ["sale", "userId"],
@@ -156,8 +157,9 @@ async function assertNoNegativeAggregates(connection) {
   if (Number(row.invalidRows) > 0) fail("Refusing to widen delivery quantities: negative legacy quantities need manual review.");
 }
 
-export async function upgradeLegacyDeliveryTracking(connection, expectedDatabase = "tun_pipe_shop") {
-  if (!supportedDatabases.has(expectedDatabase)) fail("Refusing delivery upgrade: unsupported database name.");
+const defaultConnectionFactory = async () => pool;
+
+async function applyLegacyDeliveryTrackingUpgrade(connection, expectedDatabase) {
   await assertTargetDatabase(connection, expectedDatabase);
   let schema = await inspectSchema(connection);
   requireIntIdColumns(schema);
@@ -278,17 +280,32 @@ export async function upgradeLegacyDeliveryTracking(connection, expectedDatabase
   return { database: expectedDatabase, deliveryItemTable: true, deliveryIdempotencyTable: true, packagingDetailsColumn: true };
 }
 
+export async function upgradeLegacyDeliveryTracking({ databaseName, connectionFactory = defaultConnectionFactory } = {}) {
+  if (connectionFactory !== defaultConnectionFactory) {
+    throw new Error('Custom connectionFactory is not allowed in the public upgradeLegacyDeliveryTracking API.');
+  }
+  assertNonProductionMigrationTarget(databaseName);
+  const connection = await connectionFactory();
+  await verifyTrustedTarget(connection);
+  try {
+    return await applyLegacyDeliveryTrackingUpgrade(connection, databaseName);
+  } finally {
+    await connection.end?.();
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
-  if (args.length !== 2 || args[0] !== "--database" || !supportedDatabases.has(args[1])) {
-    fail("Usage: node src/scripts/upgradeLegacyDeliveryTracking.js --database tun_pipe_shop|tun_pipe_shop_test");
+  if (args.length !== 2 || args[0] !== "--database") {
+    fail("Usage: node src/scripts/upgradeLegacyDeliveryTracking.js --database <non-production-database>");
   }
   const expectedDatabase = args[1];
+  assertNonProductionMigrationTarget(expectedDatabase);
   if (process.env.DB_NAME !== expectedDatabase) {
     fail(`DB_NAME must explicitly equal ${expectedDatabase}; no default database is accepted.`);
   }
   try {
-    const result = await upgradeLegacyDeliveryTracking(pool, expectedDatabase);
+    const result = await upgradeLegacyDeliveryTracking({ databaseName: expectedDatabase });
     process.stdout.write(`Delivery tracking schema is ready in ${result.database}, including line packaging details. Existing delivery quantities were not allocated to lines.\n`);
   } finally {
     await pool.end();

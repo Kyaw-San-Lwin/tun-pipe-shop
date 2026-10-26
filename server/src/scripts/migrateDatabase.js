@@ -4,6 +4,8 @@ import { readdir, readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import mysql from "mysql2/promise";
+import { verifyTrustedTarget } from "./verifyTrustedTarget.js";
+import { assertNonProductionMigrationTarget } from "./migrationTarget.js";
 
 const migrationDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "../../../database/migrations");
 const trackingTable = "schema_migrations";
@@ -16,7 +18,7 @@ function normalizeCreateTable(sql) {
   return sql.replace(/\sAUTO_INCREMENT=\d+/gi, "").trim();
 }
 
-function splitSqlStatements(sql) {
+export function splitSqlStatements(sql) {
   const statements = [];
   let statement = "";
   let quote = null;
@@ -158,17 +160,26 @@ export function assertSupportedUntrackedSchema({ existingTables, existingViews =
 }
 
 export async function migrateDatabase({ databaseName, adoptExisting = false, mysqlOptions = {}, connectionFactory = mysql.createConnection }) {
-  if (!/^[A-Za-z0-9_]+$/.test(databaseName || "")) {
-    throw new Error("Pass a valid, explicit database name to the migration runner.");
+  // Public API must not accept custom connection factories or MySQL options – they bypass trust verification.
+  if (connectionFactory !== mysql.createConnection) {
+    throw new Error('Custom connectionFactory is not allowed in the public migrateDatabase API.');
   }
+  if (Object.keys(mysqlOptions).length > 0) {
+    throw new Error('Custom MySQL options are not allowed in the public migrateDatabase API.');
+  }
+
+  assertNonProductionMigrationTarget(databaseName);
   const connection = await connectionFactory({
     host: process.env.DB_HOST || "localhost",
     port: Number(process.env.DB_PORT || 3306),
     user: process.env.DB_USER || "root",
     password: process.env.DB_PASSWORD || "",
-    ...mysqlOptions,
     database: databaseName,
   });
+  // Verify server identity and database against trusted profiles before any other work.
+  await verifyTrustedTarget(connection);
+
+
   try {
     await assertSelectedDatabase(connection, databaseName);
     const lockName = `migration:${databaseName}`.slice(0, 64);

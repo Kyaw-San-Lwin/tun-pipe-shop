@@ -52,7 +52,8 @@ export async function resolveInventoryQuantity(connection, {
   inventoryQuantity, inventoryTrackingStatus,
 }) {
   if (inventoryTrackingStatus === "Untracked") {
-    return { trackingStatus: "Untracked", inventoryUnitId: null, inventoryUnitsPerUnit: null, inventoryQuantity: null };
+  // For wholesale orders we allow back‑order; mark as a shortage instead of throwing.
+  return { trackingStatus: "Untracked", inventoryUnitId: null, inventoryUnitsPerUnit: null, inventoryQuantity: null, shortage: true };
   }
   if (inventoryUnitId && inventoryUnitsPerUnit != null && inventoryQuantity != null) {
     const snapshotQuantity = Number(inventoryQuantity);

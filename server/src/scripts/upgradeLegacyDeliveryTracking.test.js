@@ -1,34 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { upgradeLegacyDeliveryTracking } from "./upgradeLegacyDeliveryTracking.js";
+import { assertNonProductionMigrationTarget } from "./migrationTarget.js";
 
-test("legacy delivery upgrade verifies selected database before any schema work", async () => {
-  let schemaQueries = 0;
-  let ddlStatements = 0;
-  const connection = {
-    async query() { return [[{ databaseName: "tun_pipe_shop" }], []]; },
-    async execute(sql) {
-      if (sql.includes("information_schema")) schemaQueries += 1;
-      else ddlStatements += 1;
-      throw new Error("The database identity check should stop this operation first.");
-    },
+test("legacy delivery upgrade rejects production and missing targets before opening a connection", () => {
+  assert.throws(() => assertNonProductionMigrationTarget("tun_pipe_shop"), /tun_pipe_shop is blocked/);
+  assert.throws(() => assertNonProductionMigrationTarget("TUN_PIPE_SHOP"), /tun_pipe_shop is blocked/);
+  assert.throws(() => assertNonProductionMigrationTarget(undefined), /valid, explicit non-production database name/);
+});
+
+test("legacy delivery upgrade rejects custom connection factories before opening a connection", async () => {
+  let factoryCalls = 0;
+  const connectionFactory = async () => {
+    factoryCalls += 1;
+    return {
+      async query() { return [[{ databaseName: "tun_pipe_shop_dev" }], []]; },
+    };
   };
 
   await assert.rejects(
-    upgradeLegacyDeliveryTracking(connection, "tun_pipe_shop_test"),
-    /selected database is tun_pipe_shop; expected tun_pipe_shop_test/,
+    upgradeLegacyDeliveryTracking({ databaseName: "tun_pipe_shop_dev", connectionFactory }),
+    /Custom connectionFactory is not allowed/,
   );
-  assert.equal(schemaQueries, 0);
-  assert.equal(ddlStatements, 0);
-});
-
-test("legacy delivery upgrade refuses unsupported database names", async () => {
-  let calls = 0;
-  const connection = {
-    async query() { calls += 1; return [[{ databaseName: "tun_pipe_shop" }], []]; },
-    async execute() { calls += 1; throw new Error("Should not execute."); },
-  };
-
-  await assert.rejects(upgradeLegacyDeliveryTracking(connection, "other_database"), /unsupported database name/);
-  assert.equal(calls, 0);
+  assert.equal(factoryCalls, 0, "Factory should not be invoked when rejected");
 });

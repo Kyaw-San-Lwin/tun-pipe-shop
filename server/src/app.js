@@ -28,7 +28,7 @@ import { getAllDashboardData } from "./controllers/dashboardController.js";
 
 const app = express();
 
-app.use(cors({ origin: process.env.CLIENT_ORIGIN || "http://localhost:5173" }));
+app.use(cors({ origin: process.env.CLIENT_ORIGIN || ["http://localhost:5173", "http://127.0.0.1:5173"] }));
 app.use(morgan("dev"));
 app.use(express.json());
 

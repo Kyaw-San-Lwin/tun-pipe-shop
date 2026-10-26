@@ -2,7 +2,6 @@ import { hashLogicalRequest, isValidIdempotencyKey } from "./idempotency.js";
 
 export async function claimPaymentRequest(connection, { userId, scope, key, payload }) {
   if (!isValidIdempotencyKey(key)) {
-    await connection.rollback();
     return { error: { status: 400, message: "A valid Idempotency-Key header is required." } };
   }
   const requestHash = hashLogicalRequest(payload);
@@ -15,7 +14,6 @@ export async function claimPaymentRequest(connection, { userId, scope, key, payl
     return { requestHash };
   } catch (error) {
     if (error.code !== "ER_DUP_ENTRY") throw error;
-    await connection.rollback();
     const [[previous]] = await connection.execute(
       `SELECT requestHash, responseStatus, responseBody FROM payment_idempotency
         WHERE userId = ? AND requestScope = ? AND idempotencyKey = ?`,

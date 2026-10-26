@@ -7,10 +7,14 @@ const validStatuses = ["Pending", "Issued", "Partially Returned", "Returned"];
 function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByProduct, loadUnits }) {
   const [customerId, setCustomerId] = useState("");
   const [items, setItems] = useState([{ productId: "", issuedQuantity: "", productUnitId: "", warehouseId: "" }]);
-  const [notes, setNotes] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [idempotencyKey] = useState(() => globalThis.crypto?.randomUUID?.() || ("issue-" + Date.now() + "-" + Math.random().toString(36).slice(2)));
+  const [prices, setPrices] = useState({});
+  const [idempotencyKey, setIdempotencyKey] = useState(() => globalThis.crypto?.randomUUID?.() || ("issue-" + Date.now() + "-" + Math.random().toString(36).slice(2)));
+
+  function regenerateKey() {
+    setIdempotencyKey(globalThis.crypto?.randomUUID?.() || ("issue-" + Date.now() + "-" + Math.random().toString(36).slice(2)));
+  }
 
   function updateItem(index, field, value) {
     setItems((current) =>
@@ -25,6 +29,18 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
   function removeItem(index) {
     if (items.length === 1) return;
     setItems((current) => current.filter((_, i) => i !== index));
+    setPrices((current) => { const next = { ...current }; delete next[index]; return next; });
+  }
+
+  async function fetchPrice(index) {
+    const item = items[index];
+    if (!item.productId || !item.productUnitId || !customerId) return;
+    try {
+      const data = await apiRequest(`/material-issues/price-preview?productId=${item.productId}&productUnitId=${item.productUnitId}&customerId=${customerId}`);
+      setPrices((current) => ({ ...current, [index]: data.unitPrice }));
+    } catch {
+      setPrices((current) => ({ ...current, [index]: null }));
+    }
   }
 
   function submit(event) {
@@ -40,17 +56,21 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
     }
     setError("");
     setSubmitting(true);
-      onSave({
-       customerId: Number(customerId),
-       idempotencyKey,
-       items: items.map((item) => ({
-         productId: Number(item.productId),
-         issuedQuantity: Number(item.issuedQuantity),
-         productUnitId: item.productUnitId,
-         warehouseId: Number(item.warehouseId),
-       })),
-      notes: notes.trim() || null,
-    }).finally(() => setSubmitting(false));
+    onSave({
+      customerId: Number(customerId),
+      idempotencyKey,
+      items: items.map((item) => ({
+        productId: Number(item.productId),
+        issuedQuantity: Number(item.issuedQuantity),
+        productUnitId: item.productUnitId,
+        warehouseId: Number(item.warehouseId),
+      })),
+    })
+      .catch((submitError) => {
+        regenerateKey();
+        setError(submitError.message || "Failed to create issue.");
+      })
+      .finally(() => setSubmitting(false));
   }
 
   return (
@@ -72,7 +92,10 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
         <Select
           label="Customer"
           value={customerId}
-          onChange={(event) => setCustomerId(event.target.value)}
+          onChange={(event) => {
+            setCustomerId(event.target.value);
+            items.forEach((_, index) => fetchPrice(index));
+          }}
           options={customers.map((customer) => ({ value: customer.customerId, label: customer.customerName }))}
           placeholder="Select a customer"
           required
@@ -86,6 +109,8 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
                 <th className="px-4 py-3">Product</th>
                 <th className="px-4 py-3">Unit</th>
                 <th className="px-4 py-3">Issued Qty</th>
+                <th className="px-4 py-3">Unit price</th>
+                <th className="px-4 py-3">Line total</th>
                 <th className="px-4 py-3">Source warehouse</th>
                 <th className="px-4 py-3"></th>
               </tr>
@@ -104,6 +129,7 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
                           if (productId && !unitsByProduct[Number(productId)]) {
                             loadUnits(Number(productId));
                           }
+                          fetchPrice(index);
                         }}
                         className="select !mt-0 h-11"
                         required
@@ -116,19 +142,20 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
                       </select>
                     </td>
                     <td className="px-4 py-2">
-                       <select
-                         value={item.productUnitId}
-                         onChange={(event) => updateItem(index, "productUnitId", event.target.value)}
-                         className="select !mt-0 h-11 w-32"
-                         required
-                         disabled={!item.productId}
-                         aria-label={`Unit for issue line ${index + 1}`}
-                       >
-                         <option value="">Unit</option>
-                         {productUnits.map((unit) => (
-                           <option key={unit.productUnitId} value={unit.productUnitId}>{unit.unitName}</option>
-                         ))}
-                       </select>
+                      <select value={item.productUnitId} onChange={(event) => {
+                          updateItem(index, "productUnitId", event.target.value);
+                          fetchPrice(index);
+                        }}
+                          className="select !mt-0 h-11 w-32"
+                          required
+                          disabled={!item.productId}
+                          aria-label={`Unit for issue line ${index + 1}`}
+                        >
+                          <option value="">Unit</option>
+                          {productUnits.map((unit) => (
+                            <option key={unit.productUnitId} value={unit.productUnitId}>{unit.unitName}</option>
+                          ))}
+                        </select>
                     </td>
                     <td className="px-4 py-2">
                       <input
@@ -141,6 +168,14 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
                         required
                         aria-label={`Issued quantity for issue line ${index + 1}`}
                       />
+                    </td>
+                    <td className="px-4 py-2 text-right">
+                      {prices[index] == null ? "—" : Number(prices[index]).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}
+                    </td>
+                    <td className="px-4 py-2 text-right">
+                      {prices[index] != null && item.issuedQuantity
+                        ? Number(prices[index]) * Number(item.issuedQuantity)
+                        : "—"}
                     </td>
                     <td className="px-4 py-2">
                       <select value={item.warehouseId} onChange={(event) => updateItem(index, "warehouseId", event.target.value)} className="select !mt-0 h-11" required aria-label={`Source warehouse for issue line ${index + 1}`}>
@@ -171,16 +206,23 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
           + Add product line
         </Button>
 
-        <label className="mt-4 block text-sm font-medium text-slate-700">
-          Notes
-          <textarea value={notes} onChange={(event) => setNotes(event.target.value)} className="input mt-1" rows="2" placeholder="Optional notes" />
-        </label>
+        <div className="mt-4 flex justify-end">
+          <span className="text-sm font-medium text-slate-700">
+            Issue total: {items.reduce((sum, item, index) => {
+              const price = prices[index];
+              if (price != null && item.issuedQuantity) {
+                return sum + Number(price) * Number(item.issuedQuantity);
+              }
+              return sum;
+            }, 0).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}
+          </span>
+        </div>
       </form>
     </Modal>
   );
 }
 
-function IssueDetailsModal({ issue, warehouses, busy, onClose, onConfirm, onQuantityChange, onPayment }) {
+function IssueDetailsModal({ issue, warehouses, busy, onClose, onConfirm, onCancel, onEditCustomer, onQuantityChange, onPayment, editingIssueId, editCustomerId, customers, setEditCustomerId, setEditingIssueId }) {
   const [quantities, setQuantities] = useState({});
   const [payment, setPayment] = useState({ amount: "", paymentMethod: "Cash", referenceNo: "" });
   const [targets, setTargets] = useState({});
@@ -197,18 +239,79 @@ function IssueDetailsModal({ issue, warehouses, busy, onClose, onConfirm, onQuan
     onQuantityChange(item, operation, quantity, warehouseId);
   }
 
+  function printVoucher() {
+    const printWindow = window.open("", "_blank");
+    const lineItems = issue.items.map((item) => `<tr><td>${item.productName}</td><td>${item.unit}</td><td>${item.warehouseName || "-"}</td><td>${item.issuedQuantity}</td><td>${item.returnedQuantity}</td><td>${item.balanceQuantity}</td><td>${item.unitPrice != null ? Number(item.unitPrice).toLocaleString("en-MM", { style: "currency", currency: "MMK" }) : "-"}</td></tr>`).join("");
+    const paymentsHtml = issue.payments?.length > 0
+      ? `<table><thead><tr><th>Date</th><th>Method</th><th>Reference</th><th>Amount</th></tr></thead><tbody>
+      ${issue.payments.map((p) => `<tr><td>${new Date(p.paymentDate).toLocaleDateString()}</td><td>${p.paymentMethod}</td><td>${p.referenceNo || "-"}</td><td>${Number(p.amount).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}</td></tr>`).join("")}
+      </tbody></table>`
+      : "<p>No payments recorded.</p>";
+    const transactionsHtml = issue.transactions?.length > 0
+      ? `<table><thead><tr><th>Date</th><th>Type</th><th>Quantity</th><th>Unit Price</th><th>Warehouse</th><th>By</th></tr></thead><tbody>
+      ${issue.transactions.map((t) => `<tr><td>${new Date(t.createdAt).toLocaleDateString()}</td><td>${t.transactionType}</td><td>${t.quantity}</td><td>${t.unitPrice != null ? Number(t.unitPrice).toLocaleString("en-MM", { style: "currency", currency: "MMK" }) : "-"}</td><td>${t.warehouseName || "-"}</td><td>${t.createdByName || "-"}</td></tr>`).join("")}
+      </tbody></table>`
+      : "<p>No transaction history.</p>";
+    printWindow.document.write(`
+      <html><head><title>Material Issue #${issue.issueId}</title>
+      <style>body{font-family:sans-serif;padding:20px}h1{font-size:20px}table{width:100%;border-collapse:collapse;margin-top:20px}th,td{border:1px solid #ccc;padding:8px;text-align:left}th{background:#f4f4f4}.total{font-weight:bold}h2{font-size:16px;margin-top:24px}</style></head><body>
+      <h1>Material Issue Voucher #${issue.issueId}</h1>
+      <p><strong>Customer:</strong> ${issue.customerName}</p>
+      <p><strong>Date:</strong> ${new Date(issue.issueDate).toLocaleDateString()}</p>
+      <p><strong>Status:</strong> ${issue.status}</p>
+      <p><strong>Outstanding:</strong> ${Number(issue.balance).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}</p>
+      <h2>Items</h2>
+      <table><thead><tr><th>Product</th><th>Unit</th><th>Warehouse</th><th>Issued</th><th>Returned</th><th>Outstanding</th><th>Price</th></tr></thead><tbody>
+      ${lineItems}
+      </tbody></table>
+      <h2>Payments</h2>${paymentsHtml}
+      <h2>Transaction History</h2>${transactionsHtml}
+      <p class="total">Total outstanding: ${Number(issue.balance).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}</p>
+      <button onclick="window.print()">Print</button></body></html>`);
+    printWindow.document.close();
+    printWindow.print();
+  }
+
   return (
     <Modal isOpen title={`Material Issue #${issue.issueId} — ${issue.customerName}`} size="5xl"
-      onClose={onClose} actions={<Button variant="secondary" size="sm" onClick={onClose}>Close</Button>}>
+      onClose={onClose} actions={
+        <>
+          <Button variant="secondary" size="sm" onClick={onClose}>Close</Button>
+          {issue.status === "Pending" && onCancel && <Button variant="ghost" size="sm" onClick={() => onCancel(issue.issueId)}>Cancel issue</Button>}
+          {issue.status === "Pending" && onEditCustomer && <Button variant="secondary" size="sm" onClick={() => onEditCustomer(issue.issueId)}>Edit customer</Button>}
+          <Button variant="secondary" size="sm" onClick={printVoucher}>Print voucher</Button>
+        </>
+      }>
       {error && <Alert type="error" className="mb-3">{error}</Alert>}
       <div className="mb-4 flex flex-wrap items-center gap-4 text-sm">
-        <span>Status: <StatusBadge status={issue.status} /></span>
+        <span className="flex items-center gap-1.5">
+          Status: <StatusBadge status={issue.status} />
+          {issue.dataCompleteness === "legacy-read-only" && (
+            <span className="badge badge-amber">Legacy · Read only</span>
+          )}
+        </span>
         <span>Outstanding quantity: {issue.outstandingQuantity}</span>
         {issue.dataCompleteness === "legacy-read-only"
           ? <span>Recorded legacy balance: {issue.balance} (pricing and payment history unavailable)</span>
           : <span>Outstanding amount: {Number(issue.balance).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}</span>}
         {issue.status === "Pending" && issue.dataCompleteness !== "legacy-read-only" && <Button size="sm" disabled={busy} onClick={() => onConfirm(issue.issueId)}>Confirm issue and deduct stock</Button>}
       </div>
+      {editingIssueId === issue.issueId && (
+        <div className="mt-4 p-4 rounded-lg bg-amber-50 border border-amber-200">
+          <label className="block text-sm font-medium text-slate-700 mb-2">Change customer</label>
+          <Select
+            value={editCustomerId || issue.customerId}
+            onChange={(event) => setEditCustomerId(event.target.value)}
+            options={customers.map((customer) => ({ value: customer.customerId, label: customer.customerName }))}
+            placeholder="Select customer"
+            containerClassName="mb-2"
+          />
+          <div className="flex gap-2">
+            <Button size="sm" variant="secondary" onClick={() => { setEditingIssueId(null); setEditCustomerId(""); }}>Cancel</Button>
+            <Button size="sm" variant="primary" onClick={() => onEditCustomer(issue.issueId)}>Save customer</Button>
+          </div>
+        </div>
+      )}
       <div className="overflow-x-auto rounded-lg border">
         <table className="w-full min-w-[900px] text-left text-sm">
           <thead className="bg-slate-50 text-slate-600"><tr>
@@ -274,9 +377,15 @@ export default function MaterialIssuesPage() {
   const [message, setMessage] = useState("");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [sortBy, setSortBy] = useState("issueDate");
+  const [sortDir, setSortDir] = useState("desc");
   const [modalOpen, setModalOpen] = useState(false);
   const [selectedIssue, setSelectedIssue] = useState(null);
   const [issueDetails, setIssueDetails] = useState(null);
+  const [editingIssueId, setEditingIssueId] = useState(null);
+  const [editCustomerId, setEditCustomerId] = useState("");
   const [operationBusy, setOperationBusy] = useState(false);
   const operationKeys = useRef(new Map());
 
@@ -304,11 +413,16 @@ export default function MaterialIssuesPage() {
     const params = new URLSearchParams();
     if (statusFilter) params.set("status", statusFilter);
     if (search) params.set("search", search);
+    if (dateFrom) params.set("dateFrom", dateFrom);
+    if (dateTo) params.set("dateTo", dateTo);
+    params.set("sortBy", sortBy);
+    params.set("sortDir", sortDir);
     try {
       const data = await apiRequest(`/material-issues?${params.toString()}`);
       setIssues(data.issues);
     } catch (requestError) {
       setError(requestError.message);
+      throw requestError;
     } finally {
       setLoading(false);
     }
@@ -319,12 +433,16 @@ export default function MaterialIssuesPage() {
     const params = new URLSearchParams();
     if (statusFilter) params.set("status", statusFilter);
     if (search) params.set("search", search);
+    if (dateFrom) params.set("dateFrom", dateFrom);
+    if (dateTo) params.set("dateTo", dateTo);
+    params.set("sortBy", sortBy);
+    params.set("sortDir", sortDir);
     apiRequest(`/material-issues?${params.toString()}`)
       .then((data) => { if (active) setIssues(data.issues); })
       .catch((requestError) => { if (active) setError(requestError.message); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [statusFilter, search]);
+  }, [statusFilter, search, dateFrom, dateTo, sortBy, sortDir]);
 
   async function loadUnits(productId) {
     if (unitsByProduct[productId]) return;
@@ -333,6 +451,7 @@ export default function MaterialIssuesPage() {
       setUnitsByProduct((prev) => ({ ...prev, [productId]: data.units }));
     } catch (requestError) {
       setError(requestError.message);
+      throw requestError;
     }
   }
   const loadUnitsCallback = (productId) => loadUnits(productId);
@@ -346,6 +465,7 @@ export default function MaterialIssuesPage() {
       await load();
     } catch (requestError) {
       setError(requestError.message);
+      throw requestError;
     }
   }
 
@@ -375,11 +495,43 @@ export default function MaterialIssuesPage() {
   }
 
   async function confirmIssue(issueId) {
+    const key = globalThis.crypto?.randomUUID?.() || `issue-confirm-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     setOperationBusy(true);
     try {
-      await apiRequest(`/material-issues/${issueId}/status`, { method: "PATCH", body: JSON.stringify({ status: "Issued" }) });
+      await apiRequest(`/material-issues/${issueId}/status`, { method: "PATCH", headers: { "Idempotency-Key": key }, body: JSON.stringify({ status: "Issued" }) });
       setMessage(`Material issue #${issueId} confirmed and stock deducted.`);
       await Promise.all([load(), openIssue(issueId)]);
+    } catch (requestError) { setError(requestError.message); }
+    finally { setOperationBusy(false); }
+  }
+
+  async function cancelIssue(issueId) {
+    if (!window.confirm("Cancel this pending material issue? This cannot be undone.")) return;
+    const key = globalThis.crypto?.randomUUID?.() || `issue-cancel-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    setOperationBusy(true);
+    try {
+      await apiRequest(`/material-issues/${issueId}`, { method: "DELETE", headers: { "Idempotency-Key": key } });
+      setMessage(`Material issue #${issueId} cancelled.`);
+      setIssueDetails(null);
+      setSelectedIssue(null);
+      await load();
+    } catch (requestError) { setError(requestError.message); }
+    finally { setOperationBusy(false); }
+  }
+
+  async function saveEditedCustomer(issueId) {
+    if (!editCustomerId) {
+      setError("A customer is required.");
+      return;
+    }
+    setOperationBusy(true);
+    try {
+      const data = await apiRequest(`/material-issues/${issueId}`, { method: "PUT", body: JSON.stringify({ customerId: Number(editCustomerId) }) });
+      setMessage(`Customer updated for material issue #${issueId}.`);
+      setEditingIssueId(null);
+      setEditCustomerId("");
+      await Promise.all([load(), openIssue(issueId)]);
+      setIssueDetails(data.issue);
     } catch (requestError) { setError(requestError.message); }
     finally { setOperationBusy(false); }
   }
@@ -409,11 +561,45 @@ export default function MaterialIssuesPage() {
       {message && <Alert type="success" dismissible onDismiss={() => setMessage("")} className="mt-4">{message}</Alert>}
       {error && <Alert type="error" dismissible onDismiss={() => setError("")} className="mt-4">{error}</Alert>}
 
-      <div className="mt-6 grid gap-3 rounded-xl bg-white p-4 shadow md:grid-cols-4">
+      <div className="mt-6 grid gap-3 rounded-xl bg-white p-4 shadow md:grid-cols-5">
         <Input
           value={search}
           onChange={(event) => setSearch(event.target.value)}
           placeholder="Search customer"
+          containerClassName="mb-0"
+        />
+        <Input
+          type="date"
+          value={dateFrom}
+          onChange={(event) => setDateFrom(event.target.value)}
+          placeholder="From"
+          containerClassName="mb-0"
+        />
+        <Input
+          type="date"
+          value={dateTo}
+          onChange={(event) => setDateTo(event.target.value)}
+          placeholder="To"
+          containerClassName="mb-0"
+        />
+        <Select
+          value={sortBy}
+          onChange={(event) => setSortBy(event.target.value)}
+          options={[
+            { value: "issueDate", label: "Date" },
+            { value: "customerName", label: "Customer" },
+            { value: "status", label: "Status" },
+            { value: "balance", label: "Outstanding amount" },
+          ]}
+          containerClassName="mb-0"
+        />
+        <Select
+          value={sortDir}
+          onChange={(event) => setSortDir(event.target.value)}
+          options={[
+            { value: "desc", label: "Newest first" },
+            { value: "asc", label: "Oldest first" },
+          ]}
           containerClassName="mb-0"
         />
         <Select
@@ -423,7 +609,10 @@ export default function MaterialIssuesPage() {
           placeholder="All statuses"
           containerClassName="mb-0"
         />
-        <Button variant="secondary" size="sm" onClick={load} className="h-11 self-end">Refresh</Button>
+        <div className="flex items-end gap-2">
+          <Button variant="secondary" size="sm" onClick={load} className="h-11">Refresh</Button>
+          <Button variant="outline" size="sm" onClick={() => { setDateFrom(""); setDateTo(""); load(); }} className="h-11">Clear dates</Button>
+        </div>
         <div className="text-sm text-slate-500 self-center">{issues.filter((i) => i.status !== "Returned").length} open issues</div>
       </div>
 
@@ -449,7 +638,11 @@ export default function MaterialIssuesPage() {
                   <td className="px-6 py-4 font-medium">{issue.customerName}</td>
                   <td className="px-6 py-4">{new Date(issue.issueDate).toLocaleDateString()}</td>
               <td className="px-6 py-4">{issue.outstandingQuantity ?? "Unknown"}{issue.dataCompleteness === "legacy-read-only" && <span className="ml-2 text-xs text-amber-700">Legacy · read only</span>}</td>
-                  <td className="px-6 py-4">{Number(issue.balance).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}</td>
+                  <td className="px-6 py-4">
+                    {issue.dataCompleteness === "legacy-read-only"
+                      ? <span className="text-slate-400 text-xs">Unavailable (legacy)</span>
+                      : Number(issue.balance).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}
+                  </td>
                   <td className="px-6 py-4"><StatusBadge status={issue.status} /></td>
                   <td className="px-6 py-4">{issue.createdByName}</td>
                   <td className="px-6 py-4"><Button variant="ghost" size="sm" onClick={() => openIssue(issue.issueId)}>Open</Button></td>
@@ -476,8 +669,15 @@ export default function MaterialIssuesPage() {
           issue={issueDetails}
           warehouses={warehouses}
           busy={operationBusy}
-          onClose={() => { setIssueDetails(null); setSelectedIssue(null); }}
+          editingIssueId={editingIssueId}
+          editCustomerId={editCustomerId}
+          customers={customers}
+          setEditCustomerId={setEditCustomerId}
+          setEditingIssueId={setEditingIssueId}
+          onClose={() => { setIssueDetails(null); setSelectedIssue(null); setEditingIssueId(null); }}
           onConfirm={confirmIssue}
+          onCancel={cancelIssue}
+          onEditCustomer={(issueId) => saveEditedCustomer(issueId)}
           onQuantityChange={changeIssueQuantity}
           onPayment={payIssue}
         />

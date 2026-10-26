@@ -9,6 +9,12 @@ const legacyIssueColumns = {
   material_issue: ["issueId", "customerId", "issueDate", "status", "balance", "createdBy"],
   material_issue_item: ["issueItemId", "issueId", "productId", "productUnitId", "issuedQuantity", "returnedQuantity", "balanceQuantity"],
 };
+// Modern item-level columns present in the application baseline (0001) and all later schemas.
+const modernItemColumns = {
+  material_issue: ["issueId", "customerId", "issueDate", "status", "balance", "createdBy"],
+  material_issue_item: ["itemId", "issueId", "productId", "productUnitId", "warehouseId", "issuedQuantity", "returnedQuantity", "balanceQuantity", "unitPrice"],
+};
+// Full current schema also has outstandingQuantity on the header row and the ledger tables.
 const currentIssueColumns = {
   material_issue: ["issueId", "customerId", "issueDate", "status", "balance", "outstandingQuantity", "createdBy"],
   material_issue_item: ["itemId", "issueId", "productId", "productUnitId", "warehouseId", "issuedQuantity", "returnedQuantity", "balanceQuantity", "unitPrice"],
@@ -28,7 +34,14 @@ export async function inspectMaterialIssueCompatibility(connection) {
   const has = (profile) => Object.entries(profile).every(([table, required]) =>
     required.every((column) => columns.get(table)?.has(column)));
   const hasLedger = columns.has("material_issue_transaction") || columns.has("material_issue_payment_allocation");
+  const hasOutstandingQty = columns.get("material_issue")?.has("outstandingQuantity");
+  // Fully migrated: modern columns + outstandingQuantity + ledger tables.
   if (has(currentIssueColumns) && hasLedger) return "current";
+  // Application baseline (migration 0001) without the ledger migration (0003) yet applied:
+  // modern item columns present but outstandingQuantity and ledger are absent.
+  // Creation and listing are safe; confirm/collect/return require the ledger.
+  if (has(modernItemColumns) && !hasOutstandingQty && !hasLedger) return "baseline";
+  // Strict legacy fixture DB: only the original legacy columns, nothing modern.
   if (has(legacyIssueColumns)
     && !columns.get("material_issue")?.has("outstandingQuantity")
     && !columns.get("material_issue_item")?.has("itemId")
@@ -38,12 +51,23 @@ export async function inspectMaterialIssueCompatibility(connection) {
   return "unsupported";
 }
 
+// Require at least the modern baseline schema (creation and listing).
+async function requireModernIssueSchema(connection) {
+  const profile = await inspectMaterialIssueCompatibility(connection);
+  if (profile === "legacy-read-only" || profile === "unsupported") {
+    throw Object.assign(new Error(profile === "legacy-read-only"
+      ? "This historical material issue uses the legacy schema and is read-only. Warehouse, price, and stock history are unavailable, so it cannot be changed safely."
+      : "Material issue schema is incomplete or unsupported. No changes were made."), { statusCode: 409 });
+  }
+}
+
+// Require the fully migrated schema with ledger tables (confirm/collect/return/payment).
 async function requireCurrentIssueSchema(connection) {
   const profile = await inspectMaterialIssueCompatibility(connection);
   if (profile !== "current") {
     throw Object.assign(new Error(profile === "legacy-read-only"
       ? "This historical material issue uses the legacy schema and is read-only. Warehouse, price, and stock history are unavailable, so it cannot be changed safely."
-      : "Material issue schema is incomplete or unsupported. No changes were made."), { statusCode: 409 });
+      : "The material issue ledger migration has not been applied yet. Run the database migration (0003) to enable stock confirmation and payment tracking."), { statusCode: 409 });
   }
 }
 
@@ -118,23 +142,37 @@ async function getIssue(connection, issueId, lock = false) {
   return rows[0];
 }
 
-async function recalculateIssue(connection, issueId, requestedStatus) {
+async function recalculateIssue(connection, issueId, requestedStatus, { hasOutstandingQty = true, hasLedger = true } = {}) {
   const [[quantity]] = await connection.execute(
     "SELECT COALESCE(SUM(balanceQuantity), 0) AS outstandingQuantity FROM material_issue_item WHERE issueId = ?",
     [issueId],
   );
-  const [[gross]] = await connection.execute(
-    `SELECT COALESCE(SUM(CASE WHEN mit.transactionType = 'Return' THEN -mit.quantity * mit.unitPrice ELSE mit.quantity * mit.unitPrice END), 0) AS grossAmount
-       FROM material_issue_transaction mit JOIN material_issue_item mii ON mii.itemId = mit.itemId
-      WHERE mii.issueId = ?`,
-    [issueId],
-  );
-  const [[paid]] = await connection.execute(
-    "SELECT COALESCE(SUM(amount), 0) AS amount FROM material_issue_payment_allocation WHERE issueId = ?",
-    [issueId],
-  );
+  // For Pending issues, no transactions exist yet — derive gross from item lines directly.
+  // For confirmed issues, use the ledger (transactions) which captures actual quantities and prices.
+  let grossAmount;
+  if (requestedStatus === "Pending" || !hasLedger) {
+    const [[pendingGross]] = await connection.execute(
+      "SELECT COALESCE(SUM(issuedQuantity * unitPrice), 0) AS grossAmount FROM material_issue_item WHERE issueId = ?",
+      [issueId],
+    );
+    grossAmount = Number(pendingGross.grossAmount);
+  } else {
+    const [[ledgerGross]] = await connection.execute(
+      `SELECT COALESCE(SUM(CASE WHEN mit.transactionType = 'Return' THEN -mit.quantity * mit.unitPrice ELSE mit.quantity * mit.unitPrice END), 0) AS grossAmount
+         FROM material_issue_transaction mit JOIN material_issue_item mii ON mii.itemId = mit.itemId
+        WHERE mii.issueId = ?`,
+      [issueId],
+    );
+    grossAmount = Number(ledgerGross.grossAmount);
+  }
+  const paidAmount = hasLedger
+    ? await connection.execute(
+        "SELECT COALESCE(SUM(amount), 0) AS amount FROM material_issue_payment_allocation WHERE issueId = ?",
+        [issueId],
+      ).then(([[row]]) => Number(row.amount))
+    : 0;
   let status = requestedStatus;
-  if (requestedStatus !== "Pending") {
+  if (requestedStatus !== "Pending" && hasLedger) {
     if (Number(quantity.outstandingQuantity) === 0) status = "Returned";
     else {
       const [[returned]] = await connection.execute(
@@ -145,10 +183,17 @@ async function recalculateIssue(connection, issueId, requestedStatus) {
       status = Number(returned.count) > 0 ? "Partially Returned" : "Issued";
     }
   }
-  await connection.execute(
-    "UPDATE material_issue SET outstandingQuantity = ?, balance = ?, status = ? WHERE issueId = ?",
-    [Number(quantity.outstandingQuantity), Number(gross.grossAmount) - Number(paid.amount), status, issueId],
-  );
+  if (hasOutstandingQty) {
+    await connection.execute(
+      "UPDATE material_issue SET outstandingQuantity = ?, balance = ?, status = ? WHERE issueId = ?",
+      [Number(quantity.outstandingQuantity), grossAmount - paidAmount, status, issueId],
+    );
+  } else {
+    await connection.execute(
+      "UPDATE material_issue SET balance = ?, status = ? WHERE issueId = ?",
+      [grossAmount - paidAmount, status, issueId],
+    );
+  }
   return status;
 }
 
@@ -174,7 +219,16 @@ async function loadIssue(connection, issueId) {
        FROM material_issue_payment_allocation mipa JOIN payment p ON p.paymentId = mipa.paymentId
       WHERE mipa.issueId = ? ORDER BY p.paymentDate, mipa.paymentId`, [issueId],
   );
-  return { ...issues[0], items, payments };
+  const [transactions] = await connection.execute(
+    `SELECT mit.transactionId, mit.transactionType, mit.quantity, mit.unitPrice, mit.createdAt,
+            w.warehouseName, u.username AS createdByName
+       FROM material_issue_transaction mit
+       LEFT JOIN warehouse w ON w.warehouseId = mit.warehouseId
+       LEFT JOIN user u ON u.userId = mit.createdBy
+      WHERE mit.itemId IN (SELECT itemId FROM material_issue_item WHERE issueId = ?)
+      ORDER BY mit.createdAt, mit.transactionId`, [issueId],
+  );
+  return { ...issues[0], items, payments, transactions };
 }
 
 async function loadLegacyIssue(connection, issueId) {
@@ -202,27 +256,41 @@ export async function listMaterialIssues(req, res, next) {
   try {
     const profile = await inspectMaterialIssueCompatibility(pool);
     if (profile === "unsupported") return res.status(503).json({ message: "Material issue schema is incomplete or unsupported." });
-    const { status, search = "" } = req.query;
+    const { status, search = "", dateFrom, dateTo, sortBy = "issueDate", sortDir = "desc" } = req.query;
     if (typeof search !== "string") return res.status(400).json({ message: "Search must be a string." });
     if (status && !validStatuses.includes(status)) return res.status(400).json({ message: "Invalid status filter." });
+    if (dateFrom && isNaN(Date.parse(dateFrom))) return res.status(400).json({ message: "Invalid dateFrom value." });
+    if (dateTo && isNaN(Date.parse(dateTo))) return res.status(400).json({ message: "Invalid dateTo value." });
+    if (dateFrom && dateTo && new Date(dateFrom) > new Date(dateTo)) {
+      return res.status(400).json({ message: "dateFrom must not be after dateTo." });
+    }
+    const allowedSortColumns = ["issueDate", "customerName", "status", "balance"];
+    const allowedSortDirections = ["asc", "desc"];
+    if (!allowedSortColumns.includes(sortBy)) return res.status(400).json({ message: "Invalid sortBy value." });
+    if (!allowedSortDirections.includes(sortDir)) return res.status(400).json({ message: "Invalid sortDir value." });
     const conditions = [];
     const values = [];
     if (status) { conditions.push("mi.status = ?"); values.push(status); }
     if (search.trim()) { conditions.push("c.customerName LIKE ?"); values.push(`%${search.trim()}%`); }
+    if (dateFrom) { conditions.push("DATE(mi.issueDate) >= ?"); values.push(dateFrom); }
+    if (dateTo) { conditions.push("DATE(mi.issueDate) <= ?"); values.push(dateTo); }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+    const orderByColumnMap = { issueDate: "mi.issueDate", customerName: "c.customerName", status: "mi.status", balance: "mi.balance" };
+    const orderBy = `ORDER BY ${orderByColumnMap[sortBy]} ${sortDir}, mi.issueId DESC`;
     if (profile === "legacy-read-only") {
       const legacyConditions = [];
       const legacyValues = [];
       if (status) { legacyConditions.push("mi.status = ?"); legacyValues.push(status); }
       if (search.trim()) { legacyConditions.push("c.customerName LIKE ?"); legacyValues.push(`%${search.trim()}%`); }
+      if (dateFrom) { legacyConditions.push("DATE(mi.issueDate) >= ?"); legacyValues.push(dateFrom); }
+      if (dateTo) { legacyConditions.push("DATE(mi.issueDate) <= ?"); legacyValues.push(dateTo); }
       const legacyWhere = legacyConditions.length ? `WHERE ${legacyConditions.join(" AND ")}` : "";
       const [issues] = await pool.execute(
         `SELECT mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status,
                 (SELECT SUM(mii.balanceQuantity) FROM material_issue_item mii WHERE mii.issueId = mi.issueId) AS outstandingQuantity,
                 mi.balance, u.username AS createdByName, 'legacy-read-only' AS dataCompleteness
            FROM material_issue mi JOIN customer c ON c.customerId = mi.customerId
-           LEFT JOIN user u ON u.userId = mi.createdBy ${legacyWhere}
-          ORDER BY mi.issueDate DESC, mi.issueId DESC`, legacyValues,
+           LEFT JOIN user u ON u.userId = mi.createdBy ${legacyWhere} ${orderBy}`, legacyValues,
       );
       return res.json({ issues });
     }
@@ -232,8 +300,7 @@ export async function listMaterialIssues(req, res, next) {
         `SELECT mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status,
                 mi.outstandingQuantity, mi.balance, u.username AS createdByName
          FROM material_issue mi JOIN customer c ON c.customerId = mi.customerId
-         LEFT JOIN user u ON u.userId = mi.createdBy ${where}
-         ORDER BY mi.issueDate DESC, mi.issueId DESC`, values,
+           LEFT JOIN user u ON u.userId = mi.createdBy ${where} ${orderBy}`, values,
       );
     } catch (error) {
       if (error.code !== "ER_BAD_FIELD_ERROR" || !String(error.message).includes("outstandingQuantity")) {
@@ -250,7 +317,7 @@ export async function listMaterialIssues(req, res, next) {
          LEFT JOIN material_issue_item mii ON mii.issueId = mi.issueId
          ${where}
          GROUP BY mi.issueId, mi.customerId, c.customerName, mi.issueDate, mi.status, mi.balance, u.username
-         ORDER BY mi.issueDate DESC, mi.issueId DESC`, values,
+         ${orderBy}`, values,
       );
     }
     return res.json({ issues });
@@ -272,7 +339,12 @@ export async function getMaterialIssue(req, res, next) {
 export async function createMaterialIssue(req, res, next) {
   const connection = await pool.getConnection();
   try {
-    await requireCurrentIssueSchema(connection);
+    const profile = await inspectMaterialIssueCompatibility(connection);
+    if (profile === "legacy-read-only" || profile === "unsupported") {
+      throw Object.assign(new Error(profile === "legacy-read-only"
+        ? "This historical material issue uses the legacy schema and is read-only. Warehouse, price, and stock history are unavailable, so it cannot be changed safely."
+        : "Material issue schema is incomplete or unsupported. No changes were made."), { statusCode: 409 });
+    }
     const data = req.body;
     const message = validateMaterialIssue(data);
     if (message) return res.status(400).json({ message });
@@ -286,8 +358,9 @@ export async function createMaterialIssue(req, res, next) {
     const claim = await claimPaymentRequest(connection, {
       userId: req.user.userId, scope: "material-issue-create", key, payload: requestPayload(req),
     });
-    if (claim.error) return res.status(claim.error.status).json({ message: claim.error.message });
+    if (claim.error) { await connection.rollback(); return res.status(claim.error.status).json({ message: claim.error.message }); }
     if (claim.replay) {
+      await connection.rollback();
       res.set("Idempotency-Replayed", "true");
       return res.status(claim.status).json(claim.body);
     }
@@ -329,6 +402,11 @@ export async function createMaterialIssue(req, res, next) {
           item.warehouseId, item.issuedQuantity, price],
       );
     }
+    const hasCurrentSchema = profile === "current";
+    await recalculateIssue(connection, issueId, "Pending", {
+      hasOutstandingQty: hasCurrentSchema,
+      hasLedger: hasCurrentSchema,
+    });
     const body = { issue: await loadIssue(connection, issueId) };
     await storePaymentResponse(connection, {
       userId: req.user.userId, scope: "material-issue-create", key,
@@ -348,6 +426,17 @@ export async function updateMaterialIssueStatus(req, res, next) {
     await requireCurrentIssueSchema(connection);
     if (req.body.status !== "Issued") return res.status(400).json({ message: "Only Pending issues can be confirmed as Issued. Use the return endpoint to close an issue." });
     await connection.beginTransaction();
+    const key = req.get("Idempotency-Key");
+    const claim = await claimPaymentRequest(connection, {
+      userId: req.user.userId, scope: `material-issue-confirm:${req.params.id}`, key,
+      payload: requestPayload(req, { issueId: Number(req.params.id) }),
+    });
+    if (claim.error) { await connection.rollback(); return res.status(claim.error.status).json({ message: claim.error.message }); }
+    if (claim.replay) {
+      res.set("Idempotency-Replayed", "true");
+      await connection.rollback();
+      return res.status(claim.status).json(claim.body);
+    }
     const issue = await getIssue(connection, req.params.id, true);
     if (!issue) { await connection.rollback(); return res.status(404).json({ message: "Material issue not found." }); }
     if (issue.status !== "Pending") { await connection.rollback(); return res.status(409).json({ message: `Cannot issue a material issue in ${issue.status} status.` }); }
@@ -380,8 +469,12 @@ export async function updateMaterialIssueStatus(req, res, next) {
       );
       await connection.execute("UPDATE material_issue_item SET balanceQuantity = issuedQuantity WHERE itemId = ?", [item.itemId]);
     }
-    await recalculateIssue(connection, req.params.id, "Issued");
+    await recalculateIssue(connection, req.params.id, "Issued", { hasOutstandingQty: true, hasLedger: true });
     const body = { issue: await loadIssue(connection, req.params.id) };
+    await storePaymentResponse(connection, {
+      userId: req.user.userId, scope: `material-issue-confirm:${req.params.id}`, key,
+      requestHash: claim.requestHash, status: 200, body,
+    });
     await connection.commit();
     return res.json(body);
   } catch (error) {
@@ -408,9 +501,10 @@ async function changeIssueQuantity(req, res, next, transactionType) {
       userId: req.user.userId, scope: `material-issue-${transactionType.toLowerCase()}:${req.params.id}:${req.params.itemId}`,
       key: req.get("Idempotency-Key"), payload: requestPayload(req, { issueId: Number(req.params.id), itemId: Number(req.params.itemId) }),
     });
-    if (claim.error) return res.status(claim.error.status).json({ message: claim.error.message });
+    if (claim.error) { await connection.rollback(); return res.status(claim.error.status).json({ message: claim.error.message }); }
     if (claim.replay) {
       res.set("Idempotency-Replayed", "true");
+      await connection.rollback();
       return res.status(claim.status).json(claim.body);
     }
     const [[item]] = await connection.execute(
@@ -504,7 +598,7 @@ async function changeIssueQuantity(req, res, next, transactionType) {
         [quantity, quantity, item.itemId],
       );
     }
-    const currentStatus = await recalculateIssue(connection, issue.issueId, issue.status);
+    const currentStatus = await recalculateIssue(connection, issue.issueId, issue.status, { hasOutstandingQty: true, hasLedger: true });
     const body = { issue: await loadIssue(connection, issue.issueId), status: currentStatus };
     await storePaymentResponse(connection, {
       userId: req.user.userId, scope: `material-issue-${transactionType.toLowerCase()}:${req.params.id}:${req.params.itemId}`,
@@ -542,8 +636,8 @@ export async function createMaterialIssuePayment(req, res, next) {
       userId: req.user.userId, scope, key: req.get("Idempotency-Key"),
       payload: requestPayload(req, { issueId: Number(issue.issueId) }),
     });
-    if (claim.error) return res.status(claim.error.status).json({ message: claim.error.message });
-    if (claim.replay) { res.set("Idempotency-Replayed", "true"); return res.status(claim.status).json(claim.body); }
+    if (claim.error) { await connection.rollback(); return res.status(claim.error.status).json({ message: claim.error.message }); }
+    if (claim.replay) { res.set("Idempotency-Replayed", "true"); await connection.rollback(); return res.status(claim.status).json(claim.body); }
     if (["Pending", "Returned"].includes(issue.status)) {
       await connection.rollback();
       return res.status(409).json({ message: "Payments can only be recorded for an issued material issue with an outstanding balance." });
@@ -563,7 +657,7 @@ export async function createMaterialIssuePayment(req, res, next) {
       "INSERT INTO material_issue_payment_allocation (issueId, paymentId, amount, createdBy) VALUES (?, ?, ?, ?)",
       [issue.issueId, result.insertId, amount, req.user.userId],
     );
-    await recalculateIssue(connection, issue.issueId, issue.status);
+    await recalculateIssue(connection, issue.issueId, issue.status, { hasOutstandingQty: true, hasLedger: true });
     const body = { issue: await loadIssue(connection, issue.issueId), paymentId: result.insertId, allocatedAmount: amount };
     await storePaymentResponse(connection, {
       userId: req.user.userId, scope, key: req.get("Idempotency-Key"), requestHash: claim.requestHash, status: 201, body,
@@ -574,4 +668,109 @@ export async function createMaterialIssuePayment(req, res, next) {
   finally { connection.release(); }
 }
 
-export { validStatuses };
+export async function getIssuePricePreview(req, res, next) {
+  const connection = await pool.getConnection();
+  try {
+    const { productId, productUnitId, customerId } = req.query;
+    if (!positiveId(productId) || !positiveId(productUnitId) || !positiveId(customerId)) {
+      return res.status(400).json({ message: "productId, productUnitId, and customerId are required." });
+    }
+    const [[customer]] = await connection.execute(
+      "SELECT customerId, customerType FROM customer WHERE customerId = ? AND status = 'Active'",
+      [customerId],
+    );
+    if (!customer) return res.status(404).json({ message: "Customer not found or inactive." });
+    let price;
+    try {
+      price = await resolveIssuePrice(connection, {
+        customerId: Number(customerId), customerType: customer.customerType,
+        productId: Number(productId), productUnitId: Number(productUnitId),
+        requestedPrice: null, role: req.user.role,
+      });
+    } catch (error) {
+      if (error.statusCode === 400 && error.message === "No applicable price is configured for this customer and product unit.") {
+        return res.status(400).json({
+          code: "NO_PRICING_RULE",
+          message: "No applicable pricing rule is configured for this customer and product unit.",
+        });
+      }
+      throw error;
+    }
+    return res.json({ unitPrice: price });
+  } catch (error) {
+    return next(error);
+  } finally { connection.release(); }
+}
+
+export async function updateMaterialIssue(req, res, next) {
+  const connection = await pool.getConnection();
+  try {
+    await requireModernIssueSchema(connection);
+    const data = req.body;
+    if (!positiveId(data.customerId)) {
+      return res.status(400).json({ message: "A valid customer is required." });
+    }
+    await connection.beginTransaction();
+    const issue = await getIssue(connection, req.params.id, true);
+    if (!issue) { await connection.rollback(); return res.status(404).json({ message: "Material issue not found." }); }
+    if (issue.status !== "Pending") {
+      await connection.rollback();
+      return res.status(409).json({ message: `Only Pending issues can be edited. This issue is ${issue.status}.` });
+    }
+    const [[customer]] = await connection.execute(
+      "SELECT customerId FROM customer WHERE customerId = ? AND status = 'Active' FOR UPDATE",
+      [data.customerId],
+    );
+    if (!customer) { await connection.rollback(); return res.status(400).json({ message: "The selected customer is not active." }); }
+    await connection.execute(
+      "UPDATE material_issue SET customerId = ?, updatedAt = CURRENT_TIMESTAMP WHERE issueId = ?",
+      [data.customerId, req.params.id],
+    );
+    await connection.commit();
+    return res.json({ issue: await loadIssue(connection, req.params.id) });
+  } catch (error) {
+    await connection.rollback();
+    return next(error);
+  } finally { connection.release(); }
+}
+
+export async function cancelMaterialIssue(req, res, next) {
+  const connection = await pool.getConnection();
+  try {
+    await requireModernIssueSchema(connection);
+    await connection.beginTransaction();
+    const key = req.get("Idempotency-Key");
+    const claim = await claimPaymentRequest(connection, {
+      userId: req.user.userId, scope: `material-issue-cancel:${req.params.id}`, key,
+      payload: requestPayload(req, { issueId: Number(req.params.id) }),
+    });
+    if (claim.error) { await connection.rollback(); return res.status(claim.error.status).json({ message: claim.error.message }); }
+    if (claim.replay) {
+      res.set("Idempotency-Replayed", "true");
+      await connection.rollback();
+      return res.status(claim.status).json(claim.body);
+    }
+    const issue = await getIssue(connection, req.params.id, true);
+    if (!issue) { await connection.rollback(); return res.status(404).json({ message: "Material issue not found." }); }
+    if (issue.status !== "Pending") {
+      await connection.rollback();
+      return res.status(409).json({
+        message: `Only Pending issues can be cancelled. Confirmed issues (${issue.status}) require stock reversal first.`,
+      });
+    }
+    await connection.execute("DELETE FROM material_issue_item WHERE issueId = ?", [req.params.id]);
+    await connection.execute("DELETE FROM material_issue WHERE issueId = ?", [req.params.id]);
+    const body = { message: "Material issue cancelled.", cancelledIssueId: Number(req.params.id) };
+    await storePaymentResponse(connection, {
+      userId: req.user.userId, scope: `material-issue-cancel:${req.params.id}`, key,
+      requestHash: claim.requestHash, status: 200, body,
+    });
+    await connection.commit();
+    return res.json(body);
+  } catch (error) {
+    await connection.rollback();
+    return next(error);
+  } finally { connection.release(); }
+}
+
+export { validStatuses, resolveIssuePrice };

@@ -130,8 +130,9 @@ export async function recordPayment(req, res, next) {
       key,
       payload: { customerId, ...req.body },
     });
-    if (claim.error) return res.status(claim.error.status).json({ message: claim.error.message });
+    if (claim.error) { await connection.rollback(); return res.status(claim.error.status).json({ message: claim.error.message }); }
     if (claim.replay) {
+      await connection.rollback();
       res.set("Idempotency-Replayed", "true");
       return res.status(claim.status).json(claim.body);
     }
