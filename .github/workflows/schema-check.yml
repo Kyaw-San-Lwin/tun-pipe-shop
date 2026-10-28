@@ -1,0 +1,83 @@
+name: Schema Check
+on:
+  push:
+    paths:
+      - 'server/src/scripts/**'
+      - 'database/migrations/**'
+      - '.github/workflows/schema-check.yml'
+      - 'scripts/generateCanonicalSchema.js'
+  pull_request:
+    paths:
+      - 'server/src/scripts/**'
+      - 'database/migrations/**'
+      - '.github/workflows/schema-check.yml'
+      - 'scripts/generateCanonicalSchema.js'
+
+jobs:
+  schema-check:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0.36
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_password
+          MYSQL_DATABASE: ci_test_db
+        ports:
+          - 3306:3306
+        options: >
+          --health-cmd "mysqladmin ping --silent"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 3
+    env:
+      CANONICAL_SCHEMA_DISPOSABLE: true
+      CANONICAL_SCHEMA_DB: ci_test_db
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_USER: root
+      DB_PASSWORD: ci_root_password
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install server dependencies
+        working-directory: server
+        run: npm ci
+
+      - name: Run migration and generate canonical schema
+        run: node scripts/generateCanonicalSchema.js
+        env:
+          CANONICAL_SCHEMA_DISPOSABLE: ${{ env.CANONICAL_SCHEMA_DISPOSABLE }}
+          CANONICAL_SCHEMA_DB: ${{ env.CANONICAL_SCHEMA_DB }}
+          DB_HOST: ${{ env.DB_HOST }}
+          DB_PORT: ${{ env.DB_PORT }}
+          DB_USER: ${{ env.DB_USER }}
+          DB_PASSWORD: ${{ env.DB_PASSWORD }}
+
+      - name: Verify baseline schema exists
+        run: |
+          if [ -f database/canonical_schema.baseline.sql ]; then
+            echo "Baseline schema file present."
+          else
+            echo "⚠️ Baseline canonical_schema.baseline.sql missing – please commit a trusted baseline before enabling comparison."
+            exit 1
+          fi
+        continue-on-error: false
+
+      - name: Compare canonical schema
+        run: |
+          # Compare generated schema with committed baseline using a semantics‑preserving diff.
+          # --no-index compares two arbitrary files; exit status 0 means identical.
+          if git diff --no-index --exit-code database/canonical_schema.baseline.sql database/canonical_schema.sql; then
+            echo "✅ Canonical schema matches the baseline."
+          else
+            echo "❌ Canonical schema differs from the baseline – review changes."
+            exit 1
+          fi
+        continue-on-error: false

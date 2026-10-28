@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -8,10 +9,10 @@ const trustedPath = resolve(dirname(fileURLToPath(import.meta.url)), "trustedTar
 let trustedProfiles = {};
 try {
   trustedProfiles = JSON.parse(readFileSync(trustedPath, "utf8"));
-  } catch {
-    // If missing or malformed, treat as no trusted profiles.
-    trustedProfiles = {};
-  }
+} catch {
+  // If missing or malformed, treat as no trusted profiles.
+  trustedProfiles = {};
+}
 
 /**
  * Verify that the MySQL connection is to a trusted non‑production server
@@ -19,28 +20,64 @@ try {
  * Throws on any mismatch or when no trusted profiles exist.
  */
 export async function verifyTrustedTarget(connection) {
-  // Fail‑closed if no profiles configured.
-  if (!trustedProfiles || Object.keys(trustedProfiles).length === 0) {
-    throw new Error(
-      "No trusted migration targets are configured; aborting migration.",
-    );
+  const raw = await readFile(trustedPath, "utf8");
+  const profiles = JSON.parse(raw);
+  if (!Array.isArray(profiles) || profiles.length === 0) {
+    throw new Error("No trusted migration targets are configured – aborting for safety.");
   }
 
   const [[row]] = await connection.query(
-    "SELECT @@global.server_uuid AS uuid, DATABASE() AS db",
+    "SELECT @@global.server_uuid AS serverUuid, DATABASE() AS currentDb",
   );
-  const { uuid, db } = row;
+  const { serverUuid, currentDb } = row;
 
-  const matching = Object.values(trustedProfiles).find(
-    (p) => p.serverUuid === uuid && p.databases.includes(db),
+  const match = profiles.find(
+    (p) => p.serverUuid === serverUuid && p.database === currentDb,
   );
-
-  if (!matching) {
+  if (!match) {
     throw new Error(
-      "Untrusted MySQL server or database; migration aborted.",
+      `Untrusted MySQL server or database – serverUuid=${serverUuid}, database=${currentDb}.`,
     );
   }
-
-  return true;
 }
 
+/**
+ * Verify only the MySQL server identity (UUID) against trusted profiles,
+ * ignoring the database. Used for admin connections that have not selected a database yet.
+ */
+export async function verifyTrustedTestServer(connection, expectedDatabase) {
+  const raw = await readFile(trustedPath, "utf8");
+  const profiles = JSON.parse(raw);
+  if (!Array.isArray(profiles) || profiles.length === 0) {
+    throw new Error("No trusted migration targets are configured – aborting for safety.");
+  }
+
+  const [[row]] = await connection.query(
+    "SELECT @@global.server_uuid AS serverUuid",
+  );
+  const { serverUuid } = row;
+
+  const match = profiles.find(
+    (p) => p.serverUuid === serverUuid && p.database === expectedDatabase,
+  );
+  if (!match) {
+    throw new Error(`Untrusted MySQL server or test database – serverUuid=${serverUuid}, expectedDatabase=${expectedDatabase}.`);
+  }
+}
+
+  const raw = await readFile(trustedPath, "utf8");
+  const profiles = JSON.parse(raw);
+  if (!Array.isArray(profiles) || profiles.length === 0) {
+    throw new Error("No trusted migration targets are configured – aborting for safety.");
+  }
+
+  const [[row]] = await connection.query(
+    "SELECT @@global.server_uuid AS serverUuid",
+  );
+  const { serverUuid } = row;
+
+  const match = profiles.find((p) => p.serverUuid === serverUuid);
+  if (!match) {
+    throw new Error(`Untrusted MySQL server – serverUuid=${serverUuid}.`);
+  }
+}

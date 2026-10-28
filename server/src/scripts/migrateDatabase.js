@@ -5,7 +5,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import mysql from "mysql2/promise";
 import { verifyTrustedTarget } from "./verifyTrustedTarget.js";
-import { assertNonProductionMigrationTarget } from "./migrationTarget.js";
+
 
 const migrationDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "../../../database/migrations");
 const trackingTable = "schema_migrations";
@@ -169,22 +169,26 @@ export async function migrateDatabase({ databaseName, adoptExisting = false, mys
   }
 
   assertNonProductionMigrationTarget(databaseName);
+  // Host whitelist guard – must be localhost or 127.0.0.1 before opening the connection.
+  const safeHost = assertSafeDatabaseHost(process.env.DB_HOST || "localhost");
   const connection = await connectionFactory({
-    host: process.env.DB_HOST || "localhost",
+    host: safeHost,
     port: Number(process.env.DB_PORT || 3306),
     user: process.env.DB_USER || "root",
     password: process.env.DB_PASSWORD || "",
     database: databaseName,
   });
   // Verify server identity and database against trusted profiles before any other work.
-  await verifyTrustedTarget(connection);
+  // verification moved inside try block
 
 
   try {
+    await verifyTrustedTarget(connection);
     await assertSelectedDatabase(connection, databaseName);
     const lockName = `migration:${databaseName}`.slice(0, 64);
     const [[lock]] = await connection.execute("SELECT GET_LOCK(?, 30) AS acquired", [lockName]);
-    if (lock.acquired !== 1) throw new Error(`Could not acquire migration lock for ${databaseName}.`);
+    const lockAcquired = lock.acquired === 1;
+    if (!lockAcquired) throw new Error(`Could not acquire migration lock for ${databaseName}.`);
     try {
       const files = (await readdir(migrationDirectory))
         .filter((file) => /^\d{4}_[a-z0-9_]+\.sql$/i.test(file))
@@ -240,6 +244,7 @@ export async function migrateDatabase({ databaseName, adoptExisting = false, mys
             const exactMatch = await matchesSchemaFingerprint(connection, manifest);
             if (exactMatch && adoptExisting) {
               await assertSelectedDatabase(connection, databaseName);
+    // Server identity already verified earlier at line 186
               await connection.execute(
                 `INSERT INTO ${trackingTable} (version, migrationName, checksum, executionMode) VALUES (?, ?, ?, 'adopted')`,
                 [version, file, migrationChecksum],
@@ -261,6 +266,7 @@ export async function migrateDatabase({ databaseName, adoptExisting = false, mys
             throw new Error(`Migration ${file} may not change or create the selected database.`);
           }
           await assertSelectedDatabase(connection, databaseName);
+    // Server identity already verified earlier at line 186
           await connection.query(statement);
         }
 
@@ -271,6 +277,7 @@ export async function migrateDatabase({ databaseName, adoptExisting = false, mys
           }
         }
         await assertSelectedDatabase(connection, databaseName);
+    // Server identity already verified earlier at line 186
         await connection.execute(
           `INSERT INTO ${trackingTable} (version, migrationName, checksum, executionMode) VALUES (?, ?, ?, 'applied')`,
           [version, file, migrationChecksum],
@@ -278,7 +285,9 @@ export async function migrateDatabase({ databaseName, adoptExisting = false, mys
         console.log(`Applied migration ${file}`);
       }
     } finally {
-      await connection.execute("SELECT RELEASE_LOCK(?)", [lockName]);
+      if (lockAcquired) {
+        await connection.execute("SELECT RELEASE_LOCK(?)", [lockName]);
+      }
     }
   } finally {
     await connection.end();

@@ -2,7 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api/client";
 import { getSalesUnits, resolveUnitPrice } from "../utils/salesHelpers";
 
-export default function useSalesCatalog({ customerType, search, page, pageSize, onPageOutOfRange } = {}) {
+export default function useSalesCatalog({
+  customerType,
+  search,
+  page,
+  pageSize,
+  onPageOutOfRange,
+} = {}) {
   const [products, setProducts] = useState([]);
   const [productMap, setProductMap] = useState({});
   const [unitsByProduct, setUnitsByProduct] = useState({});
@@ -21,7 +27,10 @@ export default function useSalesCatalog({ customerType, search, page, pageSize, 
     const customerUrl = customerType
       ? `/customers?status=Active&customerType=${encodeURIComponent(customerType)}`
       : "/customers?status=Active";
-    Promise.all([apiRequest(customerUrl), apiRequest("/warehouses?status=Active")])
+    Promise.all([
+      apiRequest(customerUrl),
+      apiRequest("/warehouses?status=Active"),
+    ])
       .then(([customerData, warehouseData]) => {
         if (!active) return;
         setCustomers(customerData.customers || []);
@@ -30,7 +39,9 @@ export default function useSalesCatalog({ customerType, search, page, pageSize, 
       .catch((requestError) => {
         if (active) setError(requestError.message);
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, [customerType]);
 
   useEffect(() => {
@@ -47,7 +58,9 @@ export default function useSalesCatalog({ customerType, search, page, pageSize, 
           productParams.set("includeDetails", "true");
           if (search?.trim()) productParams.set("search", search.trim());
         }
-        const productData = await apiRequest(`/products?${productParams.toString()}`);
+        const productData = await apiRequest(
+          `/products?${productParams.toString()}`,
+        );
         if (!active) return;
         const productList = productData.products || [];
         const productLookup = {};
@@ -57,7 +70,11 @@ export default function useSalesCatalog({ customerType, search, page, pageSize, 
         setProducts(productList);
         setProductMap(productLookup);
         setPagination(productData.pagination || null);
-        if (paginated && productData.pagination?.totalPages > 0 && page > productData.pagination.totalPages) {
+        if (
+          paginated &&
+          productData.pagination?.totalPages > 0 &&
+          page > productData.pagination.totalPages
+        ) {
           onPageOutOfRange?.(productData.pagination.totalPages);
         }
         if (paginated) {
@@ -72,7 +89,9 @@ export default function useSalesCatalog({ customerType, search, page, pageSize, 
         }
 
         const unitResults = await Promise.all(
-          productList.map((product) => apiRequest(`/products/${product.productId}/units?status=Active`)),
+          productList.map((product) =>
+            apiRequest(`/products/${product.productId}/units?status=Active`),
+          ),
         );
         if (!active) return;
         const unitsMap = {};
@@ -82,17 +101,24 @@ export default function useSalesCatalog({ customerType, search, page, pageSize, 
         setUnitsByProduct(unitsMap);
 
         const pricingResults = await Promise.all(
-          productList.map((product) => apiRequest(`/products/${product.productId}/pricing`)),
+          productList.map((product) =>
+            apiRequest(`/products/${product.productId}/pricing`),
+          ),
         );
         if (!active) return;
         const pricingMap = {};
         productList.forEach((product, index) => {
-          pricingMap[product.productId] = pricingResults[index]?.pricingRules || [];
+          pricingMap[product.productId] =
+            pricingResults[index]?.pricingRules || [];
         });
         setPricingByProduct(pricingMap);
 
         const availabilityResults = await Promise.all(
-          productList.map((product) => apiRequest(`/inventory/availability/${product.productId}`).catch(() => null)),
+          productList.map((product) =>
+            apiRequest(`/inventory/availability/${product.productId}`).catch(
+              () => null,
+            ),
+          ),
         );
         if (!active) return;
         const availabilityMap = {};
@@ -126,30 +152,49 @@ export default function useSalesCatalog({ customerType, search, page, pageSize, 
       setAvailabilityByProduct((previous) => ({ ...previous, [id]: data }));
       return data;
     } catch (requestError) {
-      if (id) setError(requestError.message || "Could not load product availability.");
+      if (id)
+        setError(
+          requestError.message || "Could not load product availability.",
+        );
       return null;
     } finally {
       setLoadingAvailability(false);
     }
   }, []);
 
-  const getUnitsForProduct = useCallback((productId) => {
-    const units = unitsByProduct[Number(productId)] || [];
-    return units.filter((u) => u.status === "Active" || !u.status);
-  }, [unitsByProduct]);
+  const getUnitsForProduct = useCallback(
+    (productId) => {
+      const units = unitsByProduct[Number(productId)] || [];
+      return units.filter((u) => u.status === "Active" || !u.status);
+    },
+    [unitsByProduct],
+  );
 
-  const getDefaultUnit = useCallback((productId) => {
-    return getSalesUnits(getUnitsForProduct(productId))[0]?.unitName || "";
-  }, [getUnitsForProduct]);
+  const getDefaultUnit = useCallback(
+    (productId) => {
+      return getSalesUnits(getUnitsForProduct(productId))[0]?.unitName || "";
+    },
+    [getUnitsForProduct],
+  );
 
-  const getPriceForProduct = useCallback((productId, unit, saleType, customerId) => {
-    const rules = pricingByProduct[Number(productId)] || [];
-    return resolveUnitPrice(rules, unit, saleType, customerId);
-  }, [pricingByProduct]);
+  const getPriceForProduct = useCallback(
+    (productId, unit, saleType, customerId) => {
+      const rules = pricingByProduct[Number(productId)] || [];
+      return resolveUnitPrice(rules, unit, saleType, customerId);
+    },
+    [pricingByProduct],
+  );
 
-  const getProduct = useCallback((productId) => productMap[Number(productId)] || null, [productMap]);
+  const getProduct = useCallback(
+    (productId) => productMap[Number(productId)] || null,
+    [productMap],
+  );
 
-  const getCustomer = useCallback((customerId) => customers.find((c) => c.customerId === Number(customerId)) || null, [customers]);
+  const getCustomer = useCallback(
+    (customerId) =>
+      customers.find((c) => c.customerId === Number(customerId)) || null,
+    [customers],
+  );
 
   return {
     products,
@@ -164,8 +209,10 @@ export default function useSalesCatalog({ customerType, search, page, pageSize, 
     error,
     pagination,
     fetchAvailability,
-    getAvailability: (productId) => availabilityByProduct[Number(productId)] || null,
-    getAvailabilityCached: (productId) => availabilityCache.current[Number(productId)] || null,
+    getAvailability: (productId) =>
+      availabilityByProduct[Number(productId)] || null,
+    getAvailabilityCached: (productId) =>
+      availabilityCache.current[Number(productId)] || null,
     getUnitsForProduct,
     getDefaultUnit,
     getPriceForProduct,

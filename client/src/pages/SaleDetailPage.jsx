@@ -495,6 +495,17 @@ export default function SaleDetailPage() {
     URL.revokeObjectURL(url);
   }
 
+  function printItemList() {
+    const lines = (sale?.items || []).map((item) => `  ${item.productName || item.productId} x ${formatNumber(item.quantity)}`).join("\n");
+    const blob = new Blob([`${printRef}\nItems:\n${lines}`], { type: "text/plain" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${printRef.replace(/\s/g, "_")}_items.txt`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
   function switchTab(tab) {
     setActiveTab(tab);
     if (tab === "Fulfilment" && sale && !fulfilment && !fulfilmentLoading) {
@@ -651,6 +662,9 @@ export default function SaleDetailPage() {
       case "Items":
         return (
           <div className="space-y-3">
+            <div className="flex justify-end">
+              <Button variant="outline" size="sm" onClick={printItemList}>Print Item List</Button>
+            </div>
             <table className="w-full text-sm text-left">
               <thead className="bg-slate-50 text-slate-600">
                 <tr>
@@ -671,7 +685,9 @@ export default function SaleDetailPage() {
                     <td className="px-3 py-2 text-right">{formatNumber(item.quantity)}</td>
                     <td className="px-3 py-2 text-right">{formatCurrency(item.subtotal)}</td>
                     <td className="px-3 py-2 text-right">
-                      <Button variant="ghost" size="sm" onClick={() => openProcurement(item)}>Procure</Button>
+                      {sale?.fulfilmentStatus !== "Fulfilled" && (
+                        <Button variant="ghost" size="sm" onClick={() => openProcurement(item)}>Procure</Button>
+                      )}
                     </td>
                   </tr>
                 ))}
