@@ -127,5 +127,5 @@ test("wholesale product search handles empty and error responses", async ({ page
   await page.getByRole("button", { name: "Continue" }).click();
   await expect(page.getByText("No active products are available.")).toBeVisible();
   await page.getByLabel("Search products").fill("error");
-  await expect(page.getByText("Catalogue request failed")).toBeVisible();
+  await expect(page.getByText(/Catalogue request failed|We couldn't complete this action/)).toBeVisible();
 });

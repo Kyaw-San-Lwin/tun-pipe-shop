@@ -47,8 +47,6 @@ export default function WholesaleOrderPage() {
   const [debouncedProductSearch, setDebouncedProductSearch] = useState("");
   const [productPage, setProductPage] = useState(1);
   const [productPageSize, setProductPageSize] = useState(25);
-  const [productDropdownOpen, setProductDropdownOpen] = useState(false);
-  const [highlightedProductIndex, setHighlightedProductIndex] = useState(0);
   const correctProductPage = useCallback((page) => setProductPage(page), []);
   const {
     products,
@@ -114,58 +112,35 @@ export default function WholesaleOrderPage() {
     [wholesaleCustomers],
   );
 
-  // Derive pre-selected customer details from the query parameter.
+  const productOptions = useMemo(
+    () =>
+      products
+        .filter(
+          (product) =>
+            !lines.some(
+              (line) => Number(line.productId) === Number(product.productId),
+            ),
+        )
+        .map((product) => ({
+          value: String(product.productId),
+          label: product.productName,
+        })),
+    [products, lines],
+  );
 
-// Open the product dropdown automatically once the initial product list has loaded.
-useEffect(() => {
-  if (!catalogLoading && products.length > 0 && !productDropdownOpen && debouncedProductSearch) {
-    setProductDropdownOpen(true);
-  }
-}, [catalogLoading, products, productDropdownOpen, debouncedProductSearch]);
-
-// If there is no search term, do not show any product options.
-const filteredProductOptions = debouncedProductSearch
-  ? products
-      .filter((product) => !lines.some((line) => Number(line.productId) === Number(product.productId)))
-      .map((product) => ({
-        value: String(product.productId),
-        label: product.productName,
-      }))
-  : [];
-
-// Use the filtered list for rendering.
-const productOptions = filteredProductOptions;
-  const preselectedCustomerObj = useMemo(() => {
-    if (!preselectedCustomer || allCustomers.length === 0) return null;
-    return (
+  const selectedCustomer = useMemo(
+    () =>
       wholesaleCustomers.find(
-        (c) => String(c.customerId) === String(preselectedCustomer),
-      ) || null
-    );
-  }, [preselectedCustomer, wholesaleCustomers, allCustomers.length]);
+        (c) => String(c.customerId) === String(customerId),
+      ) || null,
+    [wholesaleCustomers, customerId],
+  );
 
-  // Display fields: use the pre-selected customer when available, otherwise the
-  // values set by the user via the Select onChange handler.
-  const displayCustomerName = preselectedCustomerObj
-    ? preselectedCustomerObj.customerName || ""
-    : customerName;
-  const displayShippingAddress = preselectedCustomerObj
-    ? preselectedCustomerObj.deliveryAddress || ""
-    : shippingAddress;
-  const displayCustomerType = preselectedCustomerObj
-    ? preselectedCustomerObj.customerType || ""
-    : customerType;
-  const displayCustomerPhone = preselectedCustomerObj
-    ? preselectedCustomerObj.phone || ""
-    : customerPhone;
-
-  // Fetch outstanding balance for the pre-selected customer.
-  useEffect(() => {
-    if (preselectedCustomerObj) {
-      fetchOutstanding(String(preselectedCustomerObj.customerId));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preselectedCustomerObj?.customerId]);
+  const displayCustomerName = selectedCustomer?.customerName || customerName;
+  const displayShippingAddress =
+    selectedCustomer?.deliveryAddress || shippingAddress;
+  const displayCustomerType = selectedCustomer?.customerType || customerType;
+  const displayCustomerPhone = selectedCustomer?.phone || customerPhone;
 
   const balancesCache = useRef({});
   async function fetchOutstanding(selectedCustomerId) {
@@ -190,6 +165,35 @@ const productOptions = filteredProductOptions;
       setOutstandingBalance(null);
     }
   }
+
+  useEffect(() => {
+    let active = true;
+    const id = Number(customerId);
+    if (!id) return;
+    const loadBalance = async () => {
+      if (balancesCache.current[id] !== undefined) {
+        await Promise.resolve();
+        if (active) setOutstandingBalance(balancesCache.current[id]);
+        return;
+      }
+      try {
+        const data = await apiRequest("/reports/outstanding-balances");
+        if (!active) return;
+        const map = {};
+        (data.customers || []).forEach((c) => {
+          map[c.customerId] = parseNumber(c.outstandingBalance);
+        });
+        balancesCache.current = { ...balancesCache.current, ...map };
+        setOutstandingBalance(map[id] ?? null);
+      } catch {
+        if (active) setOutstandingBalance(null);
+      }
+    };
+    loadBalance();
+    return () => {
+      active = false;
+    };
+  }, [customerId]);
 
   const discountAmount = parseNumber(discount);
   const grandTotal = useMemo(() => sumItemsTotal(lines), [lines]);
@@ -276,15 +280,6 @@ const productOptions = filteredProductOptions;
 
 
 
-console.log({
-  productDropdownOpen,
-  productOptionsCount: productOptions.length,
-  catalogLoading,
-  step,
-});
-  console.log("Products from hook:", products);
-  console.log("Product options:", productOptions);
-  console.log("Product options count:", productOptions.length);
   function canProceed() {
     if (step === 0) return customerId;
     if (step === 1) return lines.length > 0;
@@ -292,7 +287,7 @@ console.log({
   }
 
   async function submit() {
-    if (!canProceed() || !customerId || lines.length === 0) return;
+    if (submitting || !canProceed() || !customerId || lines.length === 0) return;
     setSubmitting(true);
     setError("");
     const payload = {
@@ -410,92 +405,69 @@ console.log({
 
         {step === 1 && (
           <div className="space-y-4">
-            <div className="space-y-3">
-              <div className="relative">
-                <Input
-                  id="wholesale-product-search"
-                  label="Search products"
-                  placeholder="Search product names"
-                  value={productSearch}
-                  onChange={(event) => {
-                    setProductSearch(event.target.value);
-                    setSelectedProductId("");
-                    setProductPage(1);
-                    setProductDropdownOpen(true);
-                    setHighlightedProductIndex(0);
-                  }}
-                  onFocus={() => setProductDropdownOpen(true)}
-                  onBlur={() => {
-                    if (!catalogLoading) {
-                      window.setTimeout(() => setProductDropdownOpen(false), 150);
-                    }
-                  }}
-                  containerClassName="mb-0"
-                />
-                {productDropdownOpen && (
-                  <div className="absolute z-20 mt-1 max-h-64 w-full overflow-auto rounded-lg border border-slate-200 bg-white shadow-lg">
-                    {productOptions.length > 0 ? (
-                      <ul className="divide-y divide-slate-100">
-                        {productOptions.map((option, index) => (
-                          <li key={option.value}>
-                            <button
-                              type="button"
-                              className={`block w-full px-3 py-2 text-left text-sm ${index === highlightedProductIndex ? "bg-blue-50 text-blue-700" : "text-slate-700 hover:bg-slate-50"}`}
-                              onMouseDown={(event) => event.preventDefault()}
-                              onClick={() => {
-                                setSelectedProductId(option.value);
-                                setProductDropdownOpen(false);
-                              }}
-                            >
-                              {option.label}
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <p className="px-3 py-2 text-sm text-slate-500">
-                        {products.length > 0
-                          ? "All products on this page have already been added."
-                          : debouncedProductSearch
-                            ? "No matching products found."
-                            : "No active products are available."}
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
-              <p className="text-sm text-slate-500">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+              <Input
+                id="wholesale-product-search"
+                label="Search products"
+                placeholder="Search product names"
+                value={productSearch}
+                onChange={(event) => {
+                  setProductSearch(event.target.value);
+                  setSelectedProductId("");
+                  setProductPage(1);
+                }}
+                containerClassName="mb-0 sm:col-span-2"
+              />
+              <div className="sm:col-span-2 flex items-end text-sm text-slate-500">
                 {productPagination
                   ? `${productPagination.totalItems} matching products`
                   : "Search the wholesale catalogue"}
-              </p>
-            </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-              <Input
-                id="wholesale-quantity"
-                label="Quantity"
-                type="number"
-                min={1}
-                step={1}
-                value={quantityInput}
-                onChange={(event) =>
-                  setQuantityInput(parseInt(event.target.value, 10) || 1)
-                }
-              />
-              <div className="sm:col-span-2 flex items-end">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  className="h-11"
-                  disabled={!canAddSelectedLine}
-                  onClick={() =>
-                    addLine(selectedProductId, parseInt(quantityInput, 10) || 1)
-                  }
-                >
-                  Add Line
-                </Button>
               </div>
             </div>
+            {productOptions.length > 0 ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                <Select
+                  id="wholesale-product"
+                  label="Product"
+                  options={productOptions}
+                  placeholder="Select product"
+                  value={selectedProductId}
+                  onChange={(event) => setSelectedProductId(event.target.value)}
+                />
+                <Input
+                  id="wholesale-quantity"
+                  label="Quantity"
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={quantityInput}
+                  onChange={(event) =>
+                    setQuantityInput(parseInt(event.target.value, 10) || 1)
+                  }
+                />
+                <div className="sm:col-span-2 flex items-end">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="h-11"
+                    disabled={!canAddSelectedLine}
+                    onClick={() =>
+                      addLine(selectedProductId, parseInt(quantityInput, 10) || 1)
+                    }
+                  >
+                    Add Line
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <p className="rounded-lg bg-slate-50 p-4 text-sm text-slate-500">
+                {products.length > 0
+                  ? "All products on this page have already been added."
+                  : debouncedProductSearch
+                    ? "No matching products found."
+                    : "No active products are available."}
+              </p>
+            )}
             {productPagination && (
               <Pagination
                 currentPage={productPagination.currentPage}
@@ -1025,10 +997,14 @@ console.log({
 
       <ConfirmationDialog
         isOpen={confirmOpen}
-        onClose={() => setConfirmOpen(false)}
+        onClose={() => {
+          if (!submitting) setConfirmOpen(false);
+        }}
         onConfirm={() => {
-          setConfirmOpen(false);
-          submit();
+          if (!submitting) {
+            setConfirmOpen(false);
+            submit();
+          }
         }}
         title="Place Wholesale Order"
         message={`Create this wholesale order for ${displayCustomerName || "the selected customer"}?
