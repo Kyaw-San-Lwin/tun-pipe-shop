@@ -3,7 +3,7 @@ import { createProduct, getProduct, listProducts, updateProduct, updateProductIn
 import { createProductUnit, deleteProductUnit, listProductUnits, updateProductUnit, updateProductUnitStatus } from "../controllers/productUnitController.js";
 import { getProductInventory } from "../controllers/inventoryController.js";
 import { listPricingRules, createPricingRule } from "../controllers/pricingController.js";
-import { authenticate } from "../middleware/authMiddleware.js";
+import { allowRoles, authenticate } from "../middleware/authMiddleware.js";
 
 const router = Router();
 router.use(authenticate);
@@ -15,7 +15,7 @@ router.put("/units/:id", updateProductUnit);
 router.delete("/units/:id", deleteProductUnit);
 router.patch("/units/:id/status", updateProductUnitStatus);
 router.get("/:productId/pricing", listPricingRules);
-router.post("/:productId/pricing", createPricingRule);
+router.post("/:productId/pricing", allowRoles("Owner"), createPricingRule);
 router.get("/:productId/inventory", getProductInventory);
 router.put("/:id/inventory-policy", updateProductInventoryPolicy);
 router.get("/:id", getProduct);

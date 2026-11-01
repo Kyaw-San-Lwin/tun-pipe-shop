@@ -65,7 +65,10 @@ test("forecast results keep legacy unit attribution unknown when productUnitId i
   const statements = [];
   pool.execute = async (sql) => {
     statements.push(sql);
-    if (statements.length === 1) {
+    if (statements.length === 1 || statements.length === 3) {
+      return [[{ total: 1 }], []];
+    }
+    if (statements.length === 2) {
       const error = new Error("Unknown column 'f.productUnitId' in field list");
       error.code = "ER_BAD_FIELD_ERROR";
       throw error;
@@ -85,8 +88,8 @@ test("forecast results keep legacy unit attribution unknown when productUnitId i
   try {
     await listForecastResults({}, { json(value) { body = value; return this; } }, (error) => { forwardedError = error; });
     assert.equal(forwardedError, undefined);
-    assert.equal(statements.length, 2);
-    assert.doesNotMatch(statements[1], /f\.productUnitId/);
+    assert.equal(statements.length, 4);
+    assert.doesNotMatch(statements[2], /f\.productUnitId/);
     assert.equal(body.forecasts[0].productUnitId, null);
     assert.equal(body.forecasts[0].unit, null);
   } finally {

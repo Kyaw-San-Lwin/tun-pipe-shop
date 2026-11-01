@@ -58,7 +58,8 @@ export function assertSafeTestSetup() {
  *   • Open an admin connection, verify the server is trusted, then DROP/CREATE the test DB.
  *   • Run the full migration chain via `migrateDatabase`.
  */
-// ==== NEW ==== Run all safety checks **before** any MySQL connection.
+export async function resetTestDatabase() {
+  // Run all safety checks **before** any MySQL connection.
   assertSafeTestSetup();
   assertNonProductionMigrationTarget(TEST_DB_NAME);
 
@@ -77,9 +78,9 @@ export function assertSafeTestSetup() {
       console.log(`Test database ${TEST_DB_NAME} not found – will be created.`);
     }
     // Drop & recreate the disposable test database.
-    await adminConnection.query(`DROP DATABASE IF EXISTS \\`${TEST_DB_NAME}\\``);
+    await adminConnection.query(`DROP DATABASE IF EXISTS \`${TEST_DB_NAME}\``);
     await adminConnection.query(
-      `CREATE DATABASE \\`${TEST_DB_NAME}\\` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`,
+      `CREATE DATABASE \`${TEST_DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`,
     );
   } finally {
     await adminConnection.end();

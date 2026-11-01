@@ -2,46 +2,76 @@ import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api/client";
 import { Button, Modal, StatusBadge, Alert, LoadingState, EmptyState, Input, Select, PageHeader } from "../components";
 
-const validStatuses = ["Pending", "Issued", "Partially Returned", "Returned"];
+const validStatuses = ["Pending", "Issued", "Partially Returned", "Returned", "Completed"];
+
+function makeIdempotencyKey(prefix) {
+  return globalThis.crypto?.randomUUID?.() || `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function newIssueLine() {
+  return { lineId: makeIdempotencyKey("issue-line"), productId: "", issuedQuantity: "", productUnitId: "", warehouseId: "" };
+}
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[character]);
+}
 
 function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByProduct, loadUnits }) {
   const [customerId, setCustomerId] = useState("");
-  const [items, setItems] = useState([{ productId: "", issuedQuantity: "", productUnitId: "", warehouseId: "" }]);
+  const [items, setItems] = useState([newIssueLine()]);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [prices, setPrices] = useState({});
-  const [idempotencyKey, setIdempotencyKey] = useState(() => globalThis.crypto?.randomUUID?.() || ("issue-" + Date.now() + "-" + Math.random().toString(36).slice(2)));
-
-  function regenerateKey() {
-    setIdempotencyKey(globalThis.crypto?.randomUUID?.() || ("issue-" + Date.now() + "-" + Math.random().toString(36).slice(2)));
-  }
+  const submissionRef = useRef({ signature: "", key: makeIdempotencyKey("issue") });
 
   function updateItem(index, field, value) {
+    const lineId = items[index]?.lineId;
+    if (lineId && ["productId", "productUnitId"].includes(field)) {
+      setPrices((current) => { const next = { ...current }; delete next[lineId]; return next; });
+    }
     setItems((current) =>
-      current.map((item, i) => (i === index ? { ...item, [field]: value } : item)),
+      current.map((item, i) => (i === index
+        ? { ...item, [field]: value, ...(field === "productId" ? { productUnitId: "" } : {}) }
+        : item)),
     );
   }
 
   function addItem() {
-    setItems((current) => [...current, { productId: "", issuedQuantity: "", productUnitId: "", warehouseId: "" }]);
+    setItems((current) => [...current, newIssueLine()]);
   }
 
   function removeItem(index) {
     if (items.length === 1) return;
+    const removedLineId = items[index].lineId;
     setItems((current) => current.filter((_, i) => i !== index));
-    setPrices((current) => { const next = { ...current }; delete next[index]; return next; });
+    setPrices((current) => { const next = { ...current }; delete next[removedLineId]; return next; });
   }
 
-  async function fetchPrice(index) {
-    const item = items[index];
-    if (!item.productId || !item.productUnitId || !customerId) return;
-    try {
-      const data = await apiRequest(`/material-issues/price-preview?productId=${item.productId}&productUnitId=${item.productUnitId}&customerId=${customerId}`);
-      setPrices((current) => ({ ...current, [index]: data.unitPrice }));
-    } catch {
-      setPrices((current) => ({ ...current, [index]: null }));
-    }
-  }
+  const priceRequestSignature = JSON.stringify([
+    customerId,
+    items.map(({ lineId, productId, productUnitId }) => [lineId, productId, productUnitId]),
+  ]);
+
+  useEffect(() => {
+    let active = true;
+    const [requestedCustomerId, lineInputs] = JSON.parse(priceRequestSignature);
+    lineInputs.forEach(async ([lineId, productId, productUnitId]) => {
+      if (!requestedCustomerId || !productId || !productUnitId) {
+        setPrices((current) => { const next = { ...current }; delete next[lineId]; return next; });
+        return;
+      }
+      try {
+        const params = new URLSearchParams({ productId, productUnitId, customerId: requestedCustomerId });
+        const data = await apiRequest(`/material-issues/price-preview?${params.toString()}`);
+        if (active) setPrices((current) => ({ ...current, [lineId]: data.unitPrice }));
+      } catch {
+        if (active) setPrices((current) => ({ ...current, [lineId]: null }));
+      }
+    });
+    return () => { active = false; };
+  }, [priceRequestSignature]);
 
   function submit(event) {
     event.preventDefault();
@@ -56,18 +86,21 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
     }
     setError("");
     setSubmitting(true);
-    onSave({
+    const requestBody = {
       customerId: Number(customerId),
-      idempotencyKey,
       items: items.map((item) => ({
         productId: Number(item.productId),
         issuedQuantity: Number(item.issuedQuantity),
-        productUnitId: item.productUnitId,
+        productUnitId: Number(item.productUnitId),
         warehouseId: Number(item.warehouseId),
       })),
-    })
+    };
+    const signature = JSON.stringify(requestBody);
+    if (submissionRef.current.signature !== signature) {
+      submissionRef.current = { signature, key: makeIdempotencyKey("issue") };
+    }
+    onSave({ ...requestBody, idempotencyKey: submissionRef.current.key })
       .catch((submitError) => {
-        regenerateKey();
         setError(submitError.message || "Failed to create issue.");
       })
       .finally(() => setSubmitting(false));
@@ -94,7 +127,7 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
           value={customerId}
           onChange={(event) => {
             setCustomerId(event.target.value);
-            items.forEach((_, index) => fetchPrice(index));
+            setPrices({});
           }}
           options={customers.map((customer) => ({ value: customer.customerId, label: customer.customerName }))}
           placeholder="Select a customer"
@@ -119,7 +152,7 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
               {items.map((item, index) => {
                 const productUnits = item.productId ? (unitsByProduct[Number(item.productId)] || []).filter((u) => u.isSalesUnit) : [];
                 return (
-                  <tr key={index}>
+                  <tr key={item.lineId}>
                     <td className="px-4 py-2">
                       <select
                         value={item.productId}
@@ -129,7 +162,6 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
                           if (productId && !unitsByProduct[Number(productId)]) {
                             loadUnits(Number(productId));
                           }
-                          fetchPrice(index);
                         }}
                         className="select !mt-0 h-11"
                         required
@@ -144,7 +176,6 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
                     <td className="px-4 py-2">
                       <select value={item.productUnitId} onChange={(event) => {
                           updateItem(index, "productUnitId", event.target.value);
-                          fetchPrice(index);
                         }}
                           className="select !mt-0 h-11 w-32"
                           required
@@ -170,11 +201,11 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
                       />
                     </td>
                     <td className="px-4 py-2 text-right">
-                      {prices[index] == null ? "—" : Number(prices[index]).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}
+                      {prices[item.lineId] == null ? "—" : Number(prices[item.lineId]).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}
                     </td>
                     <td className="px-4 py-2 text-right">
-                      {prices[index] != null && item.issuedQuantity
-                        ? Number(prices[index]) * Number(item.issuedQuantity)
+                      {prices[item.lineId] != null && item.issuedQuantity
+                        ? Number(prices[item.lineId]) * Number(item.issuedQuantity)
                         : "—"}
                     </td>
                     <td className="px-4 py-2">
@@ -208,8 +239,8 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
 
         <div className="mt-4 flex justify-end">
           <span className="text-sm font-medium text-slate-700">
-            Issue total: {items.reduce((sum, item, index) => {
-              const price = prices[index];
+            Issue total: {items.reduce((sum, item) => {
+              const price = prices[item.lineId];
               if (price != null && item.issuedQuantity) {
                 return sum + Number(price) * Number(item.issuedQuantity);
               }
@@ -222,51 +253,115 @@ function IssueModal({ onClose, onSave, products, customers, warehouses, unitsByP
   );
 }
 
-function IssueDetailsModal({ issue, warehouses, busy, onClose, onConfirm, onCancel, onEditCustomer, onQuantityChange, onPayment, editingIssueId, editCustomerId, customers, setEditCustomerId, setEditingIssueId }) {
+function IssueDetailsModal({ issue, warehouses, busy, onClose, onConfirm, onCancel, onComplete, onQuantityChange, onPayment }) {
   const [quantities, setQuantities] = useState({});
   const [payment, setPayment] = useState({ amount: "", paymentMethod: "Cash", referenceNo: "" });
   const [targets, setTargets] = useState({});
+  const [stockByProduct, setStockByProduct] = useState({});
   const [error, setError] = useState("");
+  const amountPayable = Number(issue.amountPayable ?? 0);
+  const paidAmount = Number(issue.paidAmount ?? 0);
+  const outstandingAmount = Number(issue.outstandingAmount ?? Math.max(0, Number(issue.balance)));
+  const excessPayment = Number(issue.excessPayment ?? Math.max(0, -Number(issue.balance)));
+  const formatMoney = (amount) => Number(amount).toLocaleString("en-MM", { style: "currency", currency: "MMK" });
 
-  function submitQuantity(item, operation) {
+  useEffect(() => {
+    let active = true;
+    const productIds = [...new Set(issue.items.map((item) => item.productId))];
+    Promise.all(productIds.map(async (productId) => {
+      try {
+        const data = await apiRequest(`/inventory/availability/${productId}`);
+        return [productId, { warehouses: data.warehouses || [] }];
+      } catch {
+        return [productId, { warehouses: null }];
+      }
+    })).then((entries) => {
+      if (active) setStockByProduct(Object.fromEntries(entries));
+    });
+    return () => { active = false; };
+  }, [issue]);
+
+  async function submitQuantity(item, operation) {
     const quantity = Number(quantities[item.itemId]);
     const warehouseId = Number(targets[item.itemId] || item.warehouseId);
     if (!Number.isInteger(quantity) || quantity <= 0 || !warehouseId) {
       setError("Enter a positive whole quantity and select a warehouse.");
       return;
     }
+    if (operation === "collections") {
+      const productStock = stockByProduct[item.productId]?.warehouses;
+      if (productStock) {
+        const warehouseRows = productStock.filter((row) => Number(row.warehouseId) === warehouseId);
+        const matchingUnitRow = warehouseRows.find((row) => row.unit === item.unit);
+        const hasOnlyDifferentUnits = warehouseRows.length > 0 && !matchingUnitRow;
+        if (matchingUnitRow && quantity > Number(matchingUnitRow.quantity)) {
+          setError(`Only ${Number(matchingUnitRow.quantity).toLocaleString()} ${item.unit} available in ${matchingUnitRow.warehouseName}. Choose another warehouse or lower the quantity.`);
+          return;
+        }
+        if (!warehouseRows.length && !hasOnlyDifferentUnits) {
+          setError(`No ${item.unit} stock is recorded in the selected warehouse. Choose another warehouse.`);
+          return;
+        }
+      }
+    }
     setError("");
-    onQuantityChange(item, operation, quantity, warehouseId);
+    const result = await onQuantityChange(item, operation, quantity, warehouseId);
+    if (result?.success) setError("");
+    else if (result?.error) setError(result.error);
+  }
+
+  async function completeIssue() {
+    const lines = issue.items.filter((item) => Number(item.balanceQuantity) > 0);
+    if (!lines.length) {
+      setError("There are no outstanding materials to mark as consumed.");
+      return;
+    }
+    const summary = lines.map((item) => `• ${item.productName}: ${Number(item.balanceQuantity).toLocaleString()} ${item.unit}`).join("\n");
+    const confirmed = window.confirm(
+      `Complete / Mark Remaining Materials as Consumed?\n\n${summary}\n\nConsumed quantities will not be returned to warehouse stock. Existing payments and any outstanding balance will remain unchanged. Continue?`,
+    );
+    if (!confirmed) return;
+    setError("");
+    const result = await onComplete(issue.issueId);
+    if (result?.error) setError(result.error);
   }
 
   function printVoucher() {
     const printWindow = window.open("", "_blank");
-    const lineItems = issue.items.map((item) => `<tr><td>${item.productName}</td><td>${item.unit}</td><td>${item.warehouseName || "-"}</td><td>${item.issuedQuantity}</td><td>${item.returnedQuantity}</td><td>${item.balanceQuantity}</td><td>${item.unitPrice != null ? Number(item.unitPrice).toLocaleString("en-MM", { style: "currency", currency: "MMK" }) : "-"}</td></tr>`).join("");
+    if (!printWindow) {
+      setError("Allow pop-ups to print the material issue voucher.");
+      return;
+    }
+    const lineItems = issue.items.map((item) => `<tr><td>${escapeHtml(item.productName)}</td><td>${escapeHtml(item.unit)}</td><td>${escapeHtml(item.warehouseName || "-")}</td><td>${escapeHtml(item.issuedQuantity)}</td><td>${escapeHtml(item.returnedQuantity)}</td><td>${escapeHtml(item.consumedQuantity || 0)}</td><td>${escapeHtml(item.balanceQuantity)}</td><td>${item.unitPrice != null ? escapeHtml(Number(item.unitPrice).toLocaleString("en-MM", { style: "currency", currency: "MMK" })) : "-"}</td></tr>`).join("");
     const paymentsHtml = issue.payments?.length > 0
       ? `<table><thead><tr><th>Date</th><th>Method</th><th>Reference</th><th>Amount</th></tr></thead><tbody>
-      ${issue.payments.map((p) => `<tr><td>${new Date(p.paymentDate).toLocaleDateString()}</td><td>${p.paymentMethod}</td><td>${p.referenceNo || "-"}</td><td>${Number(p.amount).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}</td></tr>`).join("")}
+      ${issue.payments.map((p) => `<tr><td>${escapeHtml(new Date(p.paymentDate).toLocaleDateString())}</td><td>${escapeHtml(p.paymentMethod)}</td><td>${escapeHtml(p.referenceNo || "-")}</td><td>${escapeHtml(Number(p.amount).toLocaleString("en-MM", { style: "currency", currency: "MMK" }))}</td></tr>`).join("")}
       </tbody></table>`
       : "<p>No payments recorded.</p>";
     const transactionsHtml = issue.transactions?.length > 0
       ? `<table><thead><tr><th>Date</th><th>Type</th><th>Quantity</th><th>Unit Price</th><th>Warehouse</th><th>By</th></tr></thead><tbody>
-      ${issue.transactions.map((t) => `<tr><td>${new Date(t.createdAt).toLocaleDateString()}</td><td>${t.transactionType}</td><td>${t.quantity}</td><td>${t.unitPrice != null ? Number(t.unitPrice).toLocaleString("en-MM", { style: "currency", currency: "MMK" }) : "-"}</td><td>${t.warehouseName || "-"}</td><td>${t.createdByName || "-"}</td></tr>`).join("")}
+      ${issue.transactions.map((t) => `<tr><td>${escapeHtml(new Date(t.createdAt).toLocaleDateString())}</td><td>${escapeHtml(t.transactionType)}</td><td>${escapeHtml(t.quantity)}</td><td>${t.unitPrice != null ? escapeHtml(Number(t.unitPrice).toLocaleString("en-MM", { style: "currency", currency: "MMK" })) : "-"}</td><td>${escapeHtml(t.warehouseName || "-")}</td><td>${escapeHtml(t.createdByName || "-")}</td></tr>`).join("")}
       </tbody></table>`
       : "<p>No transaction history.</p>";
     printWindow.document.write(`
       <html><head><title>Material Issue #${issue.issueId}</title>
       <style>body{font-family:sans-serif;padding:20px}h1{font-size:20px}table{width:100%;border-collapse:collapse;margin-top:20px}th,td{border:1px solid #ccc;padding:8px;text-align:left}th{background:#f4f4f4}.total{font-weight:bold}h2{font-size:16px;margin-top:24px}</style></head><body>
       <h1>Material Issue Voucher #${issue.issueId}</h1>
-      <p><strong>Customer:</strong> ${issue.customerName}</p>
-      <p><strong>Date:</strong> ${new Date(issue.issueDate).toLocaleDateString()}</p>
-      <p><strong>Status:</strong> ${issue.status}</p>
-      <p><strong>Outstanding:</strong> ${Number(issue.balance).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}</p>
+      <p><strong>Customer:</strong> ${escapeHtml(issue.customerName)}</p>
+      <p><strong>Date:</strong> ${escapeHtml(new Date(issue.issueDate).toLocaleDateString())}</p>
+      <p><strong>Status:</strong> ${escapeHtml(issue.status)}</p>
+      ${issue.status === "Completed" ? `<p><strong>Completed/consumed:</strong> ${escapeHtml(issue.completedByName || "Unknown user")} · ${escapeHtml(issue.completedAt ? new Date(issue.completedAt).toLocaleString() : "time unavailable")}</p>` : ""}
+      <p><strong>Amount payable:</strong> ${escapeHtml(formatMoney(amountPayable))}</p>
+      <p><strong>Paid:</strong> ${escapeHtml(formatMoney(paidAmount))}</p>
+      <p><strong>Outstanding:</strong> ${escapeHtml(formatMoney(outstandingAmount))}</p>
+      ${excessPayment > 0 ? `<p><strong>Excess payment:</strong> ${escapeHtml(formatMoney(excessPayment))} — Owner resolution required. No refund or customer credit has been created.</p>` : ""}
       <h2>Items</h2>
-      <table><thead><tr><th>Product</th><th>Unit</th><th>Warehouse</th><th>Issued</th><th>Returned</th><th>Outstanding</th><th>Price</th></tr></thead><tbody>
+      <table><thead><tr><th>Product</th><th>Unit</th><th>Warehouse</th><th>Issued</th><th>Returned</th><th>Consumed</th><th>Outstanding</th><th>Price</th></tr></thead><tbody>
       ${lineItems}
       </tbody></table>
       <h2>Payments</h2>${paymentsHtml}
       <h2>Transaction History</h2>${transactionsHtml}
-      <p class="total">Total outstanding: ${Number(issue.balance).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}</p>
+      <p class="total">Outstanding: ${escapeHtml(formatMoney(outstandingAmount))}</p>
       <button onclick="window.print()">Print</button></body></html>`);
     printWindow.document.close();
     printWindow.print();
@@ -277,8 +372,8 @@ function IssueDetailsModal({ issue, warehouses, busy, onClose, onConfirm, onCanc
       onClose={onClose} actions={
         <>
           <Button variant="secondary" size="sm" onClick={onClose}>Close</Button>
-          {issue.status === "Pending" && onCancel && <Button variant="ghost" size="sm" onClick={() => onCancel(issue.issueId)}>Cancel issue</Button>}
-          {issue.status === "Pending" && onEditCustomer && <Button variant="secondary" size="sm" onClick={() => onEditCustomer(issue.issueId)}>Edit customer</Button>}
+          {issue.status === "Pending" && onCancel && <Button variant="ghost" size="sm" onClick={() => { setError(""); onCancel(issue.issueId).catch((cancelError) => setError(cancelError.message)); }}>Cancel issue</Button>}
+          {["Issued", "Partially Returned"].includes(issue.status) && Number(issue.outstandingQuantity) > 0 && issue.completionAvailable && <Button variant="primary" size="sm" disabled={busy} onClick={completeIssue}>Complete / Mark Remaining Materials as Consumed</Button>}
           <Button variant="secondary" size="sm" onClick={printVoucher}>Print voucher</Button>
         </>
       }>
@@ -290,62 +385,90 @@ function IssueDetailsModal({ issue, warehouses, busy, onClose, onConfirm, onCanc
             <span className="badge badge-amber">Legacy · Read only</span>
           )}
         </span>
+        <span>Customer: {issue.customerName} <span className="text-slate-500">(fixed when created)</span></span>
         <span>Outstanding quantity: {issue.outstandingQuantity}</span>
+        {issue.status === "Completed" && issue.completedAt && (
+          <span>Completed/consumed by {issue.completedByName || "Unknown user"} on {new Date(issue.completedAt).toLocaleString()}</span>
+        )}
         {issue.dataCompleteness === "legacy-read-only"
           ? <span>Recorded legacy balance: {issue.balance} (pricing and payment history unavailable)</span>
-          : <span>Outstanding amount: {Number(issue.balance).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}</span>}
+          : <div className="flex flex-wrap gap-x-4 gap-y-1">
+            <span>Amount payable: {formatMoney(amountPayable)}</span>
+            <span>Paid: {formatMoney(paidAmount)}</span>
+            <span>Outstanding: {formatMoney(outstandingAmount)}</span>
+          </div>}
         {issue.status === "Pending" && issue.dataCompleteness !== "legacy-read-only" && <Button size="sm" disabled={busy} onClick={() => onConfirm(issue.issueId)}>Confirm issue and deduct stock</Button>}
       </div>
-      {editingIssueId === issue.issueId && (
-        <div className="mt-4 p-4 rounded-lg bg-amber-50 border border-amber-200">
-          <label className="block text-sm font-medium text-slate-700 mb-2">Change customer</label>
-          <Select
-            value={editCustomerId || issue.customerId}
-            onChange={(event) => setEditCustomerId(event.target.value)}
-            options={customers.map((customer) => ({ value: customer.customerId, label: customer.customerName }))}
-            placeholder="Select customer"
-            containerClassName="mb-2"
-          />
-          <div className="flex gap-2">
-            <Button size="sm" variant="secondary" onClick={() => { setEditingIssueId(null); setEditCustomerId(""); }}>Cancel</Button>
-            <Button size="sm" variant="primary" onClick={() => onEditCustomer(issue.issueId)}>Save customer</Button>
-          </div>
-        </div>
+      {issue.requiresOwnerResolution && issue.dataCompleteness !== "legacy-read-only" && (
+        <Alert type="warning" className="mb-4">
+          Excess payment of {formatMoney(excessPayment)}. Owner resolution is required. The payment remains linked to this issue; no refund or customer credit was created.
+        </Alert>
+      )}
+      {issue.status === "Completed" && (
+        <Alert type="success" className="mb-4">
+          Remaining materials were recorded as consumed. No stock was returned or deducted again. Payment allocations and the financial balance remain unchanged.
+        </Alert>
+      )}
+      {["Issued", "Partially Returned"].includes(issue.status) && Number(issue.outstandingQuantity) > 0 && !issue.completionAvailable && (
+        <Alert type="warning" className="mb-4">
+          Complete / Consume is unavailable until database migration 0010 is installed. No stock or issue records were changed.
+        </Alert>
       )}
       <div className="overflow-x-auto rounded-lg border">
         <table className="w-full min-w-[900px] text-left text-sm">
           <thead className="bg-slate-50 text-slate-600"><tr>
             <th className="p-3">Product / Unit</th><th className="p-3">Source</th><th className="p-3">Issued</th>
-            <th className="p-3">Returned</th><th className="p-3">Outstanding</th><th className="p-3">Price / unit</th><th className="p-3">Operation</th>
+            <th className="p-3">Returned</th><th className="p-3">Consumed</th><th className="p-3">Outstanding</th><th className="p-3">Price / unit</th><th className="p-3">Operation</th>
           </tr></thead>
           <tbody className="divide-y">
             {issue.items.map((item) => (
+              (() => {
+                const productStock = stockByProduct[item.productId]?.warehouses;
+                const stockLabel = (warehouseId) => {
+                  if (!productStock) return "";
+                  const rows = productStock.filter((row) => Number(row.warehouseId) === Number(warehouseId));
+                  const matchingUnit = rows.find((row) => row.unit === item.unit);
+                  if (matchingUnit) return ` — ${Number(matchingUnit.quantity).toLocaleString()} ${matchingUnit.unit} available`;
+                  if (rows.length) return ` — stock in ${rows.map((row) => `${Number(row.quantity).toLocaleString()} ${row.unit}`).join(", ")}`;
+                  return ` — 0 ${item.unit} available`;
+                };
+                return (
               <tr key={item.itemId}>
                 <td className="p-3">{item.productName} · {item.unit}</td>
                 <td className="p-3">{item.warehouseName || "Legacy: unknown"}</td>
                 <td className="p-3">{item.issuedQuantity}</td><td className="p-3">{item.returnedQuantity}</td>
-                <td className="p-3">{item.balanceQuantity}</td>
+                <td className="p-3">{item.consumedQuantity || 0}</td><td className="p-3">{item.balanceQuantity}</td>
                 <td className="p-3">{item.unitPrice == null ? "Unavailable (legacy)" : Number(item.unitPrice).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}</td>
                 <td className="p-3">
                   {issue.dataCompleteness === "legacy-read-only"
                     ? <span className="text-slate-500">History only; reconciliation required</span>
-                    : issue.status !== "Pending" && issue.status !== "Returned" && <div className="flex flex-wrap items-center gap-2">
+                    : ["Issued", "Partially Returned"].includes(issue.status) && <div className="flex flex-wrap items-center gap-2">
                     <input aria-label={`Quantity for ${item.productName}`} type="number" min="1" step="1" className="input !mt-0 h-11 w-20" value={quantities[item.itemId] || ""} onChange={(event) => setQuantities((current) => ({ ...current, [item.itemId]: event.target.value }))} />
                     <select aria-label={`Warehouse for ${item.productName}`} className="select !mt-0 h-11 w-auto min-w-40" value={targets[item.itemId] || item.warehouseId || ""} onChange={(event) => setTargets((current) => ({ ...current, [item.itemId]: event.target.value }))}>
-                      <option value="">Choose warehouse</option>{warehouses.map((warehouse) => <option key={warehouse.warehouseId} value={warehouse.warehouseId}>{warehouse.warehouseName}</option>)}
+                      <option value="">Choose warehouse</option>{warehouses.map((warehouse) => <option key={warehouse.warehouseId} value={warehouse.warehouseId}>{warehouse.warehouseName}{stockLabel(warehouse.warehouseId)}</option>)}
                     </select>
                     <Button size="sm" variant="secondary" className="h-11" disabled={busy} onClick={() => submitQuantity(item, "collections")}>Collect</Button>
                     <Button size="sm" variant="ghost" className="h-11" disabled={busy || item.balanceQuantity <= 0} onClick={() => submitQuantity(item, "returns")}>Return</Button>
                   </div>}
                 </td>
               </tr>
+                );
+              })()
             ))}
           </tbody>
         </table>
       </div>
       {issue.dataCompleteness !== "legacy-read-only" && issue.balance > 0 && issue.status !== "Pending" && (
-        <form className="mt-5 flex flex-wrap items-end gap-3" onSubmit={(event) => { event.preventDefault(); onPayment(payment); }}>
-          <Input label="Payment amount" type="number" min="0.01" step="0.01" value={payment.amount} onChange={(event) => setPayment({ ...payment, amount: event.target.value })} required containerClassName="mb-0" />
+        <form className="mt-5 flex flex-wrap items-end gap-3" onSubmit={async (event) => {
+          event.preventDefault();
+          if (Number(payment.amount) > outstandingAmount) {
+            setError(`Payment cannot exceed the outstanding amount of ${formatMoney(outstandingAmount)}.`);
+            return;
+          }
+          const recorded = await onPayment(payment);
+          if (recorded?.success) setPayment((current) => ({ ...current, amount: "", referenceNo: "" }));
+        }}>
+          <Input label="Payment amount" type="number" min="0.01" max={outstandingAmount} step="0.01" value={payment.amount} onChange={(event) => setPayment({ ...payment, amount: event.target.value })} required containerClassName="mb-0" />
           <Select label="Method" value={payment.paymentMethod} onChange={(event) => setPayment({ ...payment, paymentMethod: event.target.value })} options={["Cash", "Bank Transfer", "Cheque", "Other"].map((value) => ({ value, label: value }))} containerClassName="mb-0" />
           <Input label="Reference" value={payment.referenceNo} onChange={(event) => setPayment({ ...payment, referenceNo: event.target.value })} containerClassName="mb-0" />
           <Button type="submit" disabled={busy} className="h-11">Record payment</Button>
@@ -384,10 +507,14 @@ export default function MaterialIssuesPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [selectedIssue, setSelectedIssue] = useState(null);
   const [issueDetails, setIssueDetails] = useState(null);
-  const [editingIssueId, setEditingIssueId] = useState(null);
-  const [editCustomerId, setEditCustomerId] = useState("");
   const [operationBusy, setOperationBusy] = useState(false);
   const operationKeys = useRef(new Map());
+
+  function updateIssueFilter(setter, value) {
+    setLoading(true);
+    setError("");
+    setter(value);
+  }
 
   useEffect(() => {
     let active = true;
@@ -422,7 +549,6 @@ export default function MaterialIssuesPage() {
       setIssues(data.issues);
     } catch (requestError) {
       setError(requestError.message);
-      throw requestError;
     } finally {
       setLoading(false);
     }
@@ -490,12 +616,15 @@ export default function MaterialIssuesPage() {
       operationKeys.current.delete(signature);
       setMessage(successMessage);
       await Promise.all([load(), openIssue(selectedIssue)]);
-    } catch (requestError) { setError(requestError.message); }
+      return { success: true };
+    } catch (requestError) { setError(requestError.message); return { success: false, error: requestError.message }; }
     finally { setOperationBusy(false); }
   }
 
   async function confirmIssue(issueId) {
-    const key = globalThis.crypto?.randomUUID?.() || `issue-confirm-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const signature = `confirm:${issueId}`;
+    const key = operationKeys.current.get(signature) || makeIdempotencyKey("issue-confirm");
+    operationKeys.current.set(signature, key);
     setOperationBusy(true);
     try {
       await apiRequest(`/material-issues/${issueId}/status`, { method: "PATCH", headers: { "Idempotency-Key": key }, body: JSON.stringify({ status: "Issued" }) });
@@ -507,44 +636,38 @@ export default function MaterialIssuesPage() {
 
   async function cancelIssue(issueId) {
     if (!window.confirm("Cancel this pending material issue? This cannot be undone.")) return;
-    const key = globalThis.crypto?.randomUUID?.() || `issue-cancel-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const signature = `cancel:${issueId}`;
+    const key = operationKeys.current.get(signature) || makeIdempotencyKey("issue-cancel");
+    operationKeys.current.set(signature, key);
     setOperationBusy(true);
     try {
       await apiRequest(`/material-issues/${issueId}`, { method: "DELETE", headers: { "Idempotency-Key": key } });
+      operationKeys.current.delete(signature);
       setMessage(`Material issue #${issueId} cancelled.`);
       setIssueDetails(null);
       setSelectedIssue(null);
       await load();
-    } catch (requestError) { setError(requestError.message); }
+    } catch (requestError) { setError(requestError.message); throw requestError; }
     finally { setOperationBusy(false); }
   }
 
-  async function saveEditedCustomer(issueId) {
-    if (!editCustomerId) {
-      setError("A customer is required.");
-      return;
-    }
-    setOperationBusy(true);
-    try {
-      const data = await apiRequest(`/material-issues/${issueId}`, { method: "PUT", body: JSON.stringify({ customerId: Number(editCustomerId) }) });
-      setMessage(`Customer updated for material issue #${issueId}.`);
-      setEditingIssueId(null);
-      setEditCustomerId("");
-      await Promise.all([load(), openIssue(issueId)]);
-      setIssueDetails(data.issue);
-    } catch (requestError) { setError(requestError.message); }
-    finally { setOperationBusy(false); }
+  function completeIssue(issueId) {
+    return submitIssueOperation(
+      `/material-issues/${issueId}/complete`,
+      {},
+      `Material issue #${issueId} completed. Remaining materials were marked as consumed.`,
+    );
   }
 
   function changeIssueQuantity(item, operation, quantity, warehouseId) {
     const path = `/material-issues/${selectedIssue}/items/${item.itemId}/${operation}`;
     const body = { quantity, warehouseId };
-    submitIssueOperation(path, body, operation === "returns" ? "Unused materials returned to stock." : "Additional material collection recorded.");
+    return submitIssueOperation(path, body, operation === "returns" ? "Unused materials returned to stock." : "Additional material collection recorded.");
   }
 
   function payIssue(payment) {
     const body = { amount: Number(payment.amount), paymentMethod: payment.paymentMethod, referenceNo: payment.referenceNo || null };
-    submitIssueOperation(`/material-issues/${selectedIssue}/payments`, body, "Material issue payment recorded.");
+    return submitIssueOperation(`/material-issues/${selectedIssue}/payments`, body, "Material issue payment recorded.");
   }
 
   return (
@@ -564,27 +687,27 @@ export default function MaterialIssuesPage() {
       <div className="mt-6 grid gap-3 rounded-xl bg-white p-4 shadow md:grid-cols-5">
         <Input
           value={search}
-          onChange={(event) => setSearch(event.target.value)}
+          onChange={(event) => updateIssueFilter(setSearch, event.target.value)}
           placeholder="Search customer"
           containerClassName="mb-0"
         />
         <Input
           type="date"
           value={dateFrom}
-          onChange={(event) => setDateFrom(event.target.value)}
+          onChange={(event) => updateIssueFilter(setDateFrom, event.target.value)}
           placeholder="From"
           containerClassName="mb-0"
         />
         <Input
           type="date"
           value={dateTo}
-          onChange={(event) => setDateTo(event.target.value)}
+          onChange={(event) => updateIssueFilter(setDateTo, event.target.value)}
           placeholder="To"
           containerClassName="mb-0"
         />
         <Select
           value={sortBy}
-          onChange={(event) => setSortBy(event.target.value)}
+          onChange={(event) => updateIssueFilter(setSortBy, event.target.value)}
           options={[
             { value: "issueDate", label: "Date" },
             { value: "customerName", label: "Customer" },
@@ -595,7 +718,7 @@ export default function MaterialIssuesPage() {
         />
         <Select
           value={sortDir}
-          onChange={(event) => setSortDir(event.target.value)}
+          onChange={(event) => updateIssueFilter(setSortDir, event.target.value)}
           options={[
             { value: "desc", label: "Newest first" },
             { value: "asc", label: "Oldest first" },
@@ -604,16 +727,16 @@ export default function MaterialIssuesPage() {
         />
         <Select
           value={statusFilter}
-          onChange={(event) => setStatusFilter(event.target.value)}
+          onChange={(event) => updateIssueFilter(setStatusFilter, event.target.value)}
           options={validStatuses.map((status) => ({ value: status, label: status }))}
           placeholder="All statuses"
           containerClassName="mb-0"
         />
         <div className="flex items-end gap-2">
           <Button variant="secondary" size="sm" onClick={load} className="h-11">Refresh</Button>
-          <Button variant="outline" size="sm" onClick={() => { setDateFrom(""); setDateTo(""); load(); }} className="h-11">Clear dates</Button>
+          <Button variant="outline" size="sm" onClick={() => { setLoading(true); setDateFrom(""); setDateTo(""); }} className="h-11">Clear dates</Button>
         </div>
-        <div className="text-sm text-slate-500 self-center">{issues.filter((i) => i.status !== "Returned").length} open issues</div>
+        <div className="text-sm text-slate-500 self-center">{issues.filter((i) => !["Returned", "Completed"].includes(i.status)).length} open issues</div>
       </div>
 
       <div className="mt-6 overflow-x-auto rounded-xl bg-white shadow">
@@ -626,7 +749,7 @@ export default function MaterialIssuesPage() {
                 <th className="px-6 py-4">Customer</th>
                 <th className="px-6 py-4">Date</th>
                 <th className="px-6 py-4">Outstanding quantity</th>
-                <th className="px-6 py-4">Outstanding amount</th>
+                <th className="px-6 py-4">Outstanding / excess</th>
                 <th className="px-6 py-4">Status</th>
                 <th className="px-6 py-4">Created by</th>
                 <th className="px-6 py-4">Actions</th>
@@ -641,7 +764,9 @@ export default function MaterialIssuesPage() {
                   <td className="px-6 py-4">
                     {issue.dataCompleteness === "legacy-read-only"
                       ? <span className="text-slate-400 text-xs">Unavailable (legacy)</span>
-                      : Number(issue.balance).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}
+                      : Number(issue.balance) < 0
+                        ? <span className="font-medium text-amber-700">Overpaid by {Number(issue.excessPayment ?? -issue.balance).toLocaleString("en-MM", { style: "currency", currency: "MMK" })} · Owner review</span>
+                        : Number(issue.balance).toLocaleString("en-MM", { style: "currency", currency: "MMK" })}
                   </td>
                   <td className="px-6 py-4"><StatusBadge status={issue.status} /></td>
                   <td className="px-6 py-4">{issue.createdByName}</td>
@@ -669,15 +794,10 @@ export default function MaterialIssuesPage() {
           issue={issueDetails}
           warehouses={warehouses}
           busy={operationBusy}
-          editingIssueId={editingIssueId}
-          editCustomerId={editCustomerId}
-          customers={customers}
-          setEditCustomerId={setEditCustomerId}
-          setEditingIssueId={setEditingIssueId}
-          onClose={() => { setIssueDetails(null); setSelectedIssue(null); setEditingIssueId(null); }}
+          onClose={() => { setIssueDetails(null); setSelectedIssue(null); }}
           onConfirm={confirmIssue}
           onCancel={cancelIssue}
-          onEditCustomer={(issueId) => saveEditedCustomer(issueId)}
+          onComplete={completeIssue}
           onQuantityChange={changeIssueQuantity}
           onPayment={payIssue}
         />

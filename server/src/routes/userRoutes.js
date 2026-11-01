@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { createUser, getUser, listUsers, updateUser, updateUserStatus } from "../controllers/userController.js";
+import { createUser, getUser, listUsers, resetUserPassword, updateUser, updateUserStatus } from "../controllers/userController.js";
 import { allowRoles, authenticate } from "../middleware/authMiddleware.js";
 
 const router = Router();
@@ -9,5 +9,6 @@ router.post("/", createUser);
 router.get("/:id", getUser);
 router.put("/:id", updateUser);
 router.patch("/:id/status", updateUserStatus);
+router.patch("/:id/password", resetUserPassword);
 
 export default router;

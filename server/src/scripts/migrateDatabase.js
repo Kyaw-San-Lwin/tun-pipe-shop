@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import mysql from "mysql2/promise";
 import { verifyTrustedTarget } from "./verifyTrustedTarget.js";
+import { assertNonProductionMigrationTarget, assertSafeDatabaseHost } from "./migrationTarget.js";
 
 
 const migrationDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "../../../database/migrations");
@@ -16,6 +17,82 @@ function checksum(value) {
 
 function normalizeCreateTable(sql) {
   return sql.replace(/\sAUTO_INCREMENT=\d+/gi, "").trim();
+}
+
+export function normalizeViewDefinition(definition, currentDatabase, manifestDatabase) {
+  if (typeof definition !== "string" || !currentDatabase || !manifestDatabase) return null;
+
+  let normalized = "";
+  let quote = null;
+  for (let index = 0; index < definition.length; index += 1) {
+    const char = definition[index];
+    const next = definition[index + 1];
+
+    if (quote === "'" || quote === '"') {
+      normalized += char;
+      if (char === "\\" && next) {
+        normalized += next;
+        index += 1;
+      } else if (char === quote) {
+        if (next === quote) {
+          normalized += next;
+          index += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+
+    if (char === "'" || char === '"') {
+      quote = char;
+      normalized += char;
+      continue;
+    }
+
+    if (char !== "`") {
+      normalized += char;
+      continue;
+    }
+
+    const start = index;
+    let identifier = "";
+    let end = index + 1;
+    let closed = false;
+    while (end < definition.length) {
+      if (definition[end] === "`" && definition[end + 1] === "`") {
+        identifier += "`";
+        end += 2;
+      } else if (definition[end] === "`") {
+        closed = true;
+        break;
+      } else {
+        identifier += definition[end];
+        end += 1;
+      }
+    }
+
+    if (!closed) {
+      normalized += char;
+      continue;
+    }
+
+    let following = end + 1;
+    while (/\s/.test(definition[following] || "")) following += 1;
+    const isSchemaQualifier = definition[following] === ".";
+    if (isSchemaQualifier && currentDatabase !== manifestDatabase && identifier === manifestDatabase) {
+      return null;
+    }
+
+    if (isSchemaQualifier && identifier === currentDatabase) {
+      normalized += `\`${manifestDatabase.replaceAll("`", "``")}\``;
+    } else {
+      normalized += definition.slice(start, end + 1);
+    }
+    index = end;
+  }
+
+  return normalized.trim();
 }
 
 export function splitSqlStatements(sql) {
@@ -128,7 +205,13 @@ async function matchesSchemaFingerprint(connection, manifest, { allowPartial = f
       `SELECT VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
       [name],
     );
-    if (!rows[0] || checksum(rows[0].VIEW_DEFINITION.trim()) !== manifest.views[name]) return false;
+    const [[databaseRow]] = await connection.query("SELECT DATABASE() AS currentDatabase");
+    const definition = normalizeViewDefinition(
+      rows[0]?.VIEW_DEFINITION,
+      databaseRow.currentDatabase,
+      manifest.database,
+    );
+    if (!definition || checksum(definition) !== manifest.views[name]) return false;
   }
   return allowPartial || (actualNames.length === expectedNames.length && actualViews.length === expectedViews.length);
 }

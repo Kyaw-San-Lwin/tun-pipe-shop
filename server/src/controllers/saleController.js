@@ -34,6 +34,8 @@ export function validateSale(data) {
   if (Number.isNaN(discount) || discount < 0)
     return "Discount must be zero or greater.";
   if (data.payment) {
+    if (!data.payment || typeof data.payment !== "object" || Array.isArray(data.payment))
+      return "Payment details must be an object.";
     const paymentAmount = Number(data.payment.amount);
     if (Number.isNaN(paymentAmount) || paymentAmount < 0)
       return "Payment amount must be zero or greater.";
@@ -43,6 +45,11 @@ export function validateSale(data) {
       )
     )
       return "Payment method must be Cash, Bank Transfer, Cheque, or Other.";
+  }
+  if ((data.status || "Completed") === "Completed" && data.saleType === "Retail"
+    && saleTotal(data.items, data.discount) > 0
+    && (!data.payment || !(Number(data.payment.amount) > 0))) {
+    return "A completed retail sale requires full payment at checkout.";
   }
   return null;
 }
@@ -354,6 +361,16 @@ export async function createSale(req, res, next) {
     let paymentAtVoucher = 0;
     let balanceAfter = totalAmount;
 
+    if (saleType === "Retail" && status === "Completed") {
+      if ((totalAmount > 0 && !data.payment)
+        || (data.payment && !sameMoney(data.payment.amount, totalAmount))) {
+        await connection.rollback();
+        return res.status(400).json({ message: "Retail checkout payment must equal the final sale total." });
+      }
+      paymentAtVoucher = totalAmount;
+      balanceAfter = 0;
+    }
+
     if (saleType === "Wholesale" && customerId && status === "Completed") {
       const [customerRow] = await connection.execute(
         "SELECT customerName FROM customer WHERE customerId = ? AND status = 'Active'",
@@ -465,13 +482,8 @@ export async function createSale(req, res, next) {
     }
 
     let paymentId = null;
-    if (
-      saleType === "Wholesale" &&
-      customerId &&
-      status === "Completed" &&
-      data.payment &&
-      Number(data.payment.amount) > 0
-    ) {
+    if (status === "Completed" && data.payment && paymentAtVoucher > 0
+      && (saleType === "Retail" || (saleType === "Wholesale" && customerId))) {
       const paymentDate = data.payment.paymentDate || saleDate;
       const [paymentResult] = await connection.execute(
         `INSERT INTO payment (customerId, userId, paymentDate, amount, paymentMethod, referenceNo, status)

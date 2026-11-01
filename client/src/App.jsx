@@ -70,6 +70,28 @@ function RequireOwner() {
   return authorized ? <Outlet /> : <Navigate to="/" replace />;
 }
 
+function RequireMaterialIssueAccess() {
+  const [authorized, setAuthorized] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    apiRequest("/auth/profile")
+      .then(({ user }) => {
+        if (active) setAuthorized(["Owner", "Staff"].includes(user?.role));
+      })
+      .catch(() => {
+        if (active) setAuthorized(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (authorized === null)
+    return <p className="text-slate-600">Checking access...</p>;
+  return authorized ? <Outlet /> : <Navigate to="/" replace />;
+}
+
 function AuthenticatedLayout() {
   const [currentUser, setCurrentUser] = useState(getAuthUser);
   const navigate = useNavigate();
@@ -153,7 +175,9 @@ export default function App() {
             <Route path="/payments" element={<PaymentsPage />} />
             <Route path="/sales-returns" element={<SalesReturnsPage />} />
             <Route path="/deliveries" element={<DeliveriesPage />} />
-            <Route path="/material-issues" element={<MaterialIssuesPage />} />
+            <Route element={<RequireMaterialIssueAccess />}>
+              <Route path="/material-issues" element={<MaterialIssuesPage />} />
+            </Route>
             <Route element={<RequireOwner />}>
               <Route path="/external-procurements" element={<ExternalProcurementsPage />} />
             </Route>

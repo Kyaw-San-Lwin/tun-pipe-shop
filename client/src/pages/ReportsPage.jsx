@@ -4,6 +4,7 @@ import { apiRequest } from "../api/client";
 import {
   Alert,
   Button,
+  Combobox,
   EmptyState,
   Input,
   LoadingState,
@@ -17,6 +18,9 @@ import {
   formatDate,
   formatNumber,
 } from "../utils/salesHelpers";
+import { getReportChartSeries } from "../utils/reportChartData";
+import { reportSearchConfig, reportSearchHelperText } from "../utils/reportSearchConfig";
+import { buildReportFilterParams } from "../utils/reportFilterParams";
 
 const reportConfig = {
   sales: {
@@ -31,10 +35,10 @@ const reportConfig = {
   "product-sales": {
     group: "SALES",
     label: "Product Sales",
-    description: "Quantities and values sold per product.",
+    description: "Quantities and gross line values per product unit, before order-level discounts.",
     endpoint: "product-sales",
     dataKey: "products",
-    summaryKeys: ["productCount", "totalQuantity", "totalValue"],
+    summaryKeys: ["productCount", "totalValue"],
     filters: ["startDate", "endDate", "productId", "search"],
   },
   "retail-sales": {
@@ -79,7 +83,7 @@ const reportConfig = {
     description: "Products at or below their reorder level.",
     endpoint: "low-stock",
     dataKey: "lowStock",
-    summaryKeys: ["itemCount", "totalQuantity"],
+    summaryKeys: ["itemCount"],
     filters: ["warehouseId", "productId", "categoryId", "search"],
   },
   "out-of-stock": {
@@ -243,16 +247,99 @@ const filterLabels = {
   endDate: "Date To",
   saleType: "Sale Type",
   status: "Status",
-  search: "Search",
-  customerId: "Customer ID",
-  productId: "Product ID",
-  warehouseId: "Warehouse ID",
-  categoryId: "Category ID",
+  customerId: "Customer",
+  productId: "Product",
+  warehouseId: "Warehouse",
+  categoryId: "Category",
   stockStatus: "Stock Status",
   movementType: "Movement Type",
   paymentMethod: "Payment Method",
   procurementType: "Procurement Type",
 };
+
+const entityFilterConfig = {
+  customerId: { endpoint: "customers", dataKey: "customers", nameKey: "customerName", search: true, detailKey: "phone" },
+  productId: { endpoint: "products", dataKey: "products", nameKey: "productName", search: true, detailKey: "categoryName" },
+  warehouseId: { endpoint: "warehouses", dataKey: "warehouses", nameKey: "warehouseName", detailKey: "location" },
+  categoryId: { endpoint: "categories", dataKey: "categories", nameKey: "categoryName" },
+};
+
+function ReportEntityFilter({ filterKey, value, onChange, label }) {
+  const config = entityFilterConfig[filterKey];
+  const [inputState, setInputState] = useState({ selectedValue: "", selectedLabel: "", query: "" });
+  const query = inputState.query;
+  const inputValue = value
+    ? (inputState.selectedValue === String(value) ? inputState.selectedLabel : "")
+    : (inputState.selectedValue ? "" : inputState.query);
+  const [options, setOptions] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const requestRef = useRef(0);
+
+  useEffect(() => {
+    const requestId = ++requestRef.current;
+    const timer = setTimeout(async () => {
+      setLoading(true);
+      setError("");
+      try {
+        const params = new URLSearchParams();
+        if (config.search && query.trim()) params.set("search", query.trim());
+        if (filterKey === "productId" || filterKey === "customerId") {
+          params.set("page", "1");
+          params.set("pageSize", "100");
+        }
+        const data = await apiRequest(`/${config.endpoint}?${params.toString()}`);
+        if (requestId !== requestRef.current) return;
+        const records = Array.isArray(data?.[config.dataKey]) ? data[config.dataKey] : [];
+        const normalizedQuery = query.trim().toLocaleLowerCase();
+        const matchingRecords = config.search || !normalizedQuery
+          ? records
+          : records.filter((record) => [record[config.nameKey], record[config.detailKey]]
+            .filter(Boolean).some((part) => String(part).toLocaleLowerCase().includes(normalizedQuery)));
+        setOptions(matchingRecords.map((record) => ({
+          value: String(record[filterKey]),
+          label: String(record[config.nameKey] || "Unnamed"),
+          detail: config.detailKey ? record[config.detailKey] : "",
+        })).map((option) => ({ ...option, label: option.detail ? `${option.label} · ${option.detail}` : option.label })));
+      } catch (requestError) {
+        if (requestId === requestRef.current) setError(requestError.message || `Could not load ${label.toLowerCase()} options.`);
+      } finally {
+        if (requestId === requestRef.current) setLoading(false);
+      }
+    }, config.search && query.trim() ? 250 : 0);
+    return () => clearTimeout(timer);
+  }, [config, filterKey, label, query]);
+
+  return (
+    <div className="relative" key={filterKey}>
+      <Combobox
+        label={label}
+        value={value}
+        inputValue={inputValue}
+        onInputChange={(nextQuery) => {
+          setInputState({ selectedValue: "", selectedLabel: "", query: nextQuery });
+          if (value) onChange("");
+        }}
+        onChange={(event) => {
+          const selected = options.find((option) => option.value === String(event.target.value));
+          onChange(event.target.value);
+          setInputState({ selectedValue: String(event.target.value), selectedLabel: selected?.label || "", query: "" });
+        }}
+        options={options}
+        loading={loading}
+        errorMessage={error}
+        emptyMessage={query.trim() ? `No ${label.toLowerCase()} matches this search.` : `No ${label.toLowerCase()} options available.`}
+        placeholder={`Search ${label.toLowerCase()} or choose All`}
+        containerClassName="mb-0"
+        clearable
+        onClear={() => {
+          setInputState({ selectedValue: "", selectedLabel: "", query: "" });
+          onChange("");
+        }}
+      />
+    </div>
+  );
+}
 
 function getFilterOptions(filterKey, reportId) {
   if (filterKey === "saleType" && reportId === "sales") return saleTypeOptions;
@@ -300,6 +387,7 @@ function getFilterOptions(filterKey, reportId) {
           { value: "Issued", label: "Issued" },
           { value: "Partially Returned", label: "Partially Returned" },
           { value: "Returned", label: "Returned" },
+          { value: "Completed", label: "Completed / Consumed" },
           { value: "Cancelled", label: "Cancelled" },
         ];
       break;
@@ -309,9 +397,9 @@ function getFilterOptions(filterKey, reportId) {
     case "goods-receiving":
       if (filterKey === "status")
         return [
-          { value: "Pending", label: "Pending" },
           { value: "Received", label: "Received" },
           { value: "Allocated", label: "Allocated" },
+          { value: "Cancelled", label: "Cancelled" },
         ];
       break;
     case "forecast-results":
@@ -321,7 +409,8 @@ function getFilterOptions(filterKey, reportId) {
   return null;
 }
 
-function formatSummaryLabel(key) {
+function formatSummaryLabel(key, reportId) {
+  if (reportId === "customer-payments" && key === "totalAmount") return "Completed Collections";
   const labels = {
     totalCount: "Records",
     totalAmount: "Total Amount",
@@ -340,18 +429,18 @@ function formatSummaryValue(key, value) {
 
 const rowKeyMap = {
   sales: "saleId",
-  "product-sales": "productId",
+  "product-sales": (row) => `${row.productId}:${row.unit}`,
   "retail-sales": "saleId",
   "wholesale-sales": "saleId",
   inventory: "inventoryId",
-  "warehouse-stock": "warehouseId",
+  "warehouse-stock": (row) => `${row.warehouseId}:${row.productId}:${row.unit}`,
   "low-stock": "inventoryId",
     "out-of-stock": "inventoryId",
     "stock-movements": "movementId",
   "customer-payments": "paymentId",
   "outstanding-balances": "customerId",
   "goods-receiving": "receiptId",
-  "sales-returns": "returnId",
+  "sales-returns": (row) => row.returnItemId ?? row.returnId,
   deliveries: "deliveryId",
   "material-issues": "issueId",
   "external-procurements": "procurementId",
@@ -517,18 +606,22 @@ const columnsMap = {
     },
   ],
     "goods-receiving": [
+      { key: "receiptReference", header: "Receipt" },
       { key: "supplierName", header: "Supplier" },
-    { key: "productName", header: "Product" },
-    { key: "quantity", header: "Qty", render: (v) => formatNumber(v) },
-    { key: "unitCost", header: "Unit Cost", render: (v) => formatCurrency(v) },
-    { key: "receivedDate", header: "Date", render: (v) => formatDate(v) },
-    {
-      key: "status",
-      header: "Status",
-      render: (v) => <StatusBadge status={v} />,
-    },
-    { key: "receivedByName", header: "Received By" },
-  ],
+      { key: "productName", header: "Product" },
+      { key: "cargoGateName", header: "Cargo Gate" },
+      { key: "transportationMethod", header: "Transport Method" },
+      { key: "expectedQuantity", header: "Expected Qty", render: (v) => formatNumber(v) },
+      { key: "quantity", header: "Shop Received Qty", render: (v) => formatNumber(v) },
+      { key: "unitCost", header: "Unit Cost", render: (v) => formatCurrency(v) },
+      { key: "lineSubtotal", header: "Received Subtotal", render: (v) => formatCurrency(v) },
+      { key: "transportationCost", header: "Transport Cost", render: (v) => v == null ? "—" : formatCurrency(v) },
+      { key: "cargoArrivalDate", header: "Cargo Arrival", render: (v) => formatDate(v) },
+      { key: "shopArrivalDate", header: "Shop Arrival", render: (v) => formatDate(v) },
+      { key: "receivingStatus", header: "Receiving Status", render: (v) => <StatusBadge status={v} /> },
+      { key: "status", header: "Allocation Status", render: (v) => <StatusBadge status={v} /> },
+      { key: "receivedByName", header: "Recorded By" },
+    ],
     "sales-returns": [
       { key: "saleId", header: "Sale #" },
     { key: "customerName", header: "Customer" },
@@ -569,7 +662,7 @@ const columnsMap = {
     "material-issues": [
       { key: "customerName", header: "Customer" },
     { key: "issueDate", header: "Date", render: (v) => formatDate(v) },
-    { key: "balance", header: "Balance", render: (v) => formatNumber(v) },
+    { key: "balance", header: "Balance", render: (v) => formatCurrency(v) },
     {
       key: "status",
       header: "Status",
@@ -636,25 +729,21 @@ function buildChartConfig(reportId, data) {
   if (!data || data.length === 0) return null;
 
   const formatDateShort = (value) => formatDate(value);
+  const series = getReportChartSeries(reportId, data, formatDateShort);
+  if (!series) return null;
 
   switch (reportId) {
     case "sales":
     case "retail-sales":
     case "wholesale-sales": {
-      const grouped = {};
-      data.forEach((row) => {
-        const date = formatDateShort(row.saleDate);
-        if (!grouped[date]) grouped[date] = 0;
-        grouped[date] += Number(row.totalAmount || 0);
-      });
       return {
         type: "bar",
         data: {
-          labels: Object.keys(grouped),
+          labels: series.labels,
           datasets: [
             {
               label: "Sales (MMK)",
-              data: Object.values(grouped),
+              data: series.values,
               backgroundColor: "#3b82f6",
               borderRadius: 4,
             },
@@ -670,15 +759,14 @@ function buildChartConfig(reportId, data) {
       };
     }
     case "product-sales": {
-      const top = data.slice(0, 10);
       return {
         type: "bar",
         data: {
-          labels: top.map((d) => d.productName),
+          labels: series.labels,
           datasets: [
             {
-              label: "Sales Value (MMK)",
-              data: top.map((d) => Number(d.totalValue || 0)),
+              label: "Gross Line Value (MMK)",
+              data: series.values,
               backgroundColor: "#f59e0b",
               borderRadius: 4,
             },
@@ -694,15 +782,14 @@ function buildChartConfig(reportId, data) {
     }
     case "low-stock":
     case "out-of-stock": {
-      const top = data.slice(0, 10);
       return {
         type: "bar",
         data: {
-          labels: top.map((d) => d.productName),
+          labels: series.labels,
           datasets: [
             {
               label: "Current Quantity",
-              data: top.map((d) => Number(d.quantity || 0)),
+              data: series.values,
               backgroundColor: "#dc2626",
               borderRadius: 4,
             },
@@ -716,19 +803,13 @@ function buildChartConfig(reportId, data) {
       };
     }
     case "inventory": {
-      const byStatus = {};
-      data.forEach((row) => {
-        const s = row.stockStatus || "Unknown";
-        if (!byStatus[s]) byStatus[s] = 0;
-        byStatus[s] += 1;
-      });
       return {
         type: "doughnut",
         data: {
-          labels: Object.keys(byStatus),
+          labels: series.labels,
           datasets: [
             {
-              data: Object.values(byStatus),
+              data: series.values,
               backgroundColor: ["#16a34a", "#f59e0b", "#dc2626", "#64748b"],
               borderWidth: 0,
             },
@@ -742,20 +823,14 @@ function buildChartConfig(reportId, data) {
       };
     }
     case "customer-payments": {
-      const grouped = {};
-      data.forEach((row) => {
-        const date = formatDateShort(row.paymentDate);
-        if (!grouped[date]) grouped[date] = 0;
-        grouped[date] += Number(row.amount || 0);
-      });
       return {
         type: "bar",
         data: {
-          labels: Object.keys(grouped),
+          labels: series.labels,
           datasets: [
             {
-              label: "Payments (MMK)",
-              data: Object.values(grouped).map((v) => Number(v)),
+              label: "Completed Collections (MMK)",
+              data: series.values,
               backgroundColor: "#10b981",
               borderRadius: 4,
             },
@@ -771,15 +846,14 @@ function buildChartConfig(reportId, data) {
       };
     }
     case "outstanding-balances": {
-      const top = data.slice(0, 10);
       return {
         type: "bar",
         data: {
-          labels: top.map((d) => d.customerName),
+          labels: series.labels,
           datasets: [
             {
               label: "Outstanding (MMK)",
-              data: top.map((d) => Number(d.outstandingBalance || 0)),
+              data: series.values,
               backgroundColor: "#ef4444",
               borderRadius: 4,
             },
@@ -794,20 +868,14 @@ function buildChartConfig(reportId, data) {
       };
     }
     case "stock-movements": {
-      const byType = {};
-      data.forEach((row) => {
-        const t = row.movementType || "Unknown";
-        if (!byType[t]) byType[t] = 0;
-        byType[t] += 1;
-      });
       return {
         type: "bar",
         data: {
-          labels: Object.keys(byType),
+          labels: series.labels,
           datasets: [
             {
               label: "Movements",
-              data: Object.values(byType),
+              data: series.values,
               backgroundColor: "#3b82f6",
               borderRadius: 4,
             },
@@ -821,15 +889,14 @@ function buildChartConfig(reportId, data) {
       };
     }
     case "forecast-results": {
-      const top = data.slice(0, 10);
       return {
         type: "bar",
         data: {
-          labels: top.map((d) => d.productName),
+          labels: series.labels,
           datasets: [
             {
               label: "Predicted Value",
-              data: top.map((d) => Number(d.predictedValue || 0)),
+              data: series.values,
               backgroundColor: "#8b5cf6",
               borderRadius: 4,
             },
@@ -839,6 +906,27 @@ function buildChartConfig(reportId, data) {
           responsive: true,
           maintainAspectRatio: false,
           scales: { y: { beginAtZero: true } },
+        },
+      };
+    }
+    case "goods-receiving": {
+      return {
+        type: "bar",
+        data: {
+          labels: series.labels,
+          datasets: [
+            {
+              label: "Goods Receipts",
+              data: series.values,
+              backgroundColor: "#0ea5e9",
+              borderRadius: 4,
+            },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: { y: { beginAtZero: true, ticks: { precision: 0 } } },
         },
       };
     }
@@ -936,6 +1024,7 @@ function ReportFilters({
   generating,
   canGenerate,
   onClear,
+  filterResetKey,
 }) {
   const config = reportConfig[reportId];
   if (!config) return null;
@@ -949,15 +1038,30 @@ function ReportFilters({
     const opts = getFilterOptions(key, reportId);
 
     if (key === "search") {
+      const searchConfig = reportSearchConfig[reportId];
       return (
-        <div key={key}>
-          <Input
-            label={label}
-            placeholder={`Search ${config.label.toLowerCase()}`}
-            value={value}
-            onChange={(event) => onChange(key, event.target.value)}
-            containerClassName="mb-0"
-          />
+        <div key={key} className="flex items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <Input
+              label={searchConfig.label}
+              placeholder={searchConfig.placeholder}
+              value={value}
+              onChange={(event) => onChange(key, event.target.value)}
+              helperText={reportSearchHelperText}
+              containerClassName="mb-0"
+            />
+          </div>
+          {value && (
+            <button
+              type="button"
+              aria-label="Clear search"
+              title="Clear search"
+              onClick={() => onChange(key, "")}
+              className="mt-[27px] inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            >
+              <span aria-hidden="true">×</span>
+            </button>
+          )}
         </div>
       );
     }
@@ -988,6 +1092,18 @@ function ReportFilters({
             containerClassName="mb-0"
           />
         </div>
+      );
+    }
+
+    if (entityFilterConfig[key]) {
+      return (
+        <ReportEntityFilter
+          key={`${key}-${filterResetKey}`}
+          filterKey={key}
+          value={value}
+          label={label}
+          onChange={(nextValue) => onChange(key, nextValue)}
+        />
       );
     }
 
@@ -1041,23 +1157,30 @@ function ReportResults({ reportId, result, onExport, onPageChange, onPageSizeCha
   const columns = getColumns(reportId);
   const rowKey = getRowKey(reportId);
 
-  const serverPagination = reportId === "sales" ? result?.pagination : null;
+  const serverPagination = ["sales", "stock-movements"].includes(reportId)
+    ? result?.pagination
+    : null;
   const currentPage = serverPagination?.currentPage ?? localPage;
   const pageSize = serverPagination?.pageSize ?? localPageSize;
   const totalItems = serverPagination?.totalItems ?? fullData.length;
   const totalPages = serverPagination?.totalPages ?? Math.max(1, Math.ceil(totalItems / pageSize));
   const paginatedData = serverPagination ? fullData : fullData.slice((currentPage - 1) * pageSize, currentPage * pageSize);
-  const chartData = reportId === "sales" && result?.dailyTotals?.length ? result.dailyTotals : fullData;
+  const chartData = reportId === "sales" && result?.dailyTotals?.length
+    ? result.dailyTotals
+    : reportId === "customer-payments" && Array.isArray(result?.dailyTotals)
+      ? result.dailyTotals
+    : reportId === "stock-movements" && result?.movementTypeTotals
+      ? result.movementTypeTotals
+      : fullData;
+  const chartConfig = useMemo(() => buildChartConfig(reportId, chartData), [reportId, chartData]);
 
   const chartRef = useRef(null);
 
   useEffect(() => {
-    if (!chartRef.current || chartData.length === 0) return;
-    const chartConfig = buildChartConfig(reportId, chartData);
-    if (!chartConfig) return;
+    if (!chartRef.current || !chartConfig) return;
     const chart = new Chart(chartRef.current, chartConfig);
     return () => chart.destroy();
-  }, [chartRef, chartData, reportId]);
+  }, [chartConfig]);
 
   if (!config) return null;
 
@@ -1100,7 +1223,7 @@ function ReportResults({ reportId, result, onExport, onPageChange, onPageSizeCha
           {Object.entries(summary).map(([key, value]) => (
             <div key={key} className="rounded-lg bg-slate-50 p-3 text-center">
               <p className="text-xs text-slate-500">
-                {formatSummaryLabel(key)}
+                {formatSummaryLabel(key, reportId)}
               </p>
               <p className="text-lg font-semibold text-slate-800">
                 {formatSummaryValue(key, value)}
@@ -1110,7 +1233,7 @@ function ReportResults({ reportId, result, onExport, onPageChange, onPageSizeCha
         </div>
       )}
 
-      {chartData.length > 0 && (
+      {chartConfig && (
         <div className="mb-6 h-64 w-full">
           <canvas ref={chartRef} aria-label={`${config.label} chart`} />
         </div>
@@ -1119,7 +1242,9 @@ function ReportResults({ reportId, result, onExport, onPageChange, onPageSizeCha
       {fullData.length === 0 ? (
         <EmptyState
           title="No records found"
-          description="No data matched the selected filters. Try clearing or adjusting the filters."
+          description={reportFilters.search
+            ? `No records matched “${reportFilters.search}” and the selected filters. Clear the search or adjust the filters, then click Generate Report.`
+            : "No data matched the selected filters. Try clearing or adjusting the filters."}
         />
       ) : (
         <Table
@@ -1143,6 +1268,7 @@ function ReportResults({ reportId, result, onExport, onPageChange, onPageSizeCha
 }
 
 export default function ReportsPage() {
+  const reportRequestId = useRef(0);
   const [selectedReport, setSelectedReport] = useState(null);
   const [filters, setFilters] = useState({});
   const [result, setResult] = useState(null);
@@ -1150,51 +1276,81 @@ export default function ReportsPage() {
   const [error, setError] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [salesPageSize, setSalesPageSize] = useState(25);
+  const [filterResetKey, setFilterResetKey] = useState(0);
 
   const canGenerate = selectedReport !== null;
 
+  function invalidateReportRequest() {
+    reportRequestId.current += 1;
+    setGenerating(false);
+  }
+
+  function selectReport(reportId) {
+    invalidateReportRequest();
+    setSelectedReport(reportId);
+    setResult(null);
+    setError("");
+  }
+
+  function changeFilter(key, value) {
+    invalidateReportRequest();
+    setResult(null);
+    setError("");
+    setFilters((prev) => ({ ...prev, [key]: value }));
+  }
+
   async function generateReport(requestedPage = 1, requestedPageSize = salesPageSize) {
     if (!selectedReport) return;
+    const requestId = ++reportRequestId.current;
+    const reportId = selectedReport;
+    const requestFilters = { ...filters };
     setGenerating(true);
     setError("");
     setResult(null);
 
-    const params = new URLSearchParams();
-    Object.entries(filters).forEach(([key, value]) => {
-      if (value !== "" && value !== null && value !== undefined) {
-        params.set(key, value);
-      }
-    });
+    const params = buildReportFilterParams(requestFilters);
     if (selectedReport === "sales") {
       params.set("page", String(requestedPage));
       params.set("pageSize", String(requestedPageSize));
+    } else if (selectedReport === "stock-movements") {
+      params.set("limit", String(requestedPageSize));
+      params.set("offset", String((requestedPage - 1) * requestedPageSize));
     }
 
     try {
       const response = await apiRequest(
-        `/reports/${selectedReport}?${params.toString()}`,
+        `/reports/${reportId}?${params.toString()}`,
       );
-      const dataKey = reportConfig[selectedReport].dataKey;
+      if (requestId !== reportRequestId.current) return;
+      const dataKey = reportConfig[reportId].dataKey;
+      if (!Array.isArray(response?.[dataKey])) {
+        throw new Error(`The ${reportConfig[reportId].label} response did not include a valid ${dataKey} list.`);
+      }
       setResult({
-        [dataKey]: response[dataKey] || [],
+        [dataKey]: response[dataKey],
         summary: response.summary || null,
         pagination: response.pagination || null,
         dailyTotals: response.dailyTotals || null,
-        filters: { ...filters },
+        movementTypeTotals: response.movementTypeTotals || null,
+        filters: requestFilters,
         generatedAt: new Date().toISOString(),
       });
-      if (selectedReport === "sales") {
+      if (reportId === "sales") {
         setSalesPageSize(response.pagination?.pageSize ?? requestedPageSize);
       }
     } catch (requestError) {
-      setError(requestError.message);
+      if (requestId === reportRequestId.current) setError(requestError.message);
     } finally {
-      setGenerating(false);
+      if (requestId === reportRequestId.current) setGenerating(false);
     }
   }
 
   function clearFilters() {
+    invalidateReportRequest();
+    setResult(null);
+    setError("");
     setFilters({});
+    setFilterResetKey((key) => key + 1);
   }
 
   async function handleExport() {
@@ -1202,13 +1358,31 @@ export default function ReportsPage() {
     const dataKey = reportConfig[selectedReport].dataKey;
     let data = result[dataKey] || [];
     if (selectedReport === "sales" && result.pagination) {
-      const params = new URLSearchParams();
-      Object.entries(result.filters || {}).forEach(([key, value]) => {
-        if (value !== "" && value !== null && value !== undefined) params.set(key, value);
-      });
+      const params = buildReportFilterParams(result.filters);
       try {
         const response = await apiRequest(`/reports/sales?${params.toString()}`);
+        if (!Array.isArray(response?.sales)) throw new Error("The sales export response is incomplete.");
         data = response.sales || [];
+      } catch (requestError) {
+        setError(requestError.message);
+        return;
+      }
+    } else if (selectedReport === "stock-movements" && result.pagination) {
+      const params = buildReportFilterParams(result.filters);
+      const exportPageSize = 100;
+      try {
+        const exportPages = Math.ceil(result.pagination.totalItems / exportPageSize);
+        data = [];
+        for (let pageIndex = 0; pageIndex < exportPages; pageIndex += 1) {
+          const pageParams = new URLSearchParams(params);
+          pageParams.set("limit", String(exportPageSize));
+          pageParams.set("offset", String(pageIndex * exportPageSize));
+          const page = await apiRequest(`/reports/stock-movements?${pageParams.toString()}`);
+          if (!Array.isArray(page?.movements)) {
+            throw new Error("The stock movement export response is incomplete.");
+          }
+          data.push(...page.movements);
+        }
       } catch (requestError) {
         setError(requestError.message);
         return;
@@ -1221,7 +1395,7 @@ export default function ReportsPage() {
         .map((c) => {
           const cell =
             row[c.key] !== undefined && row[c.key] !== null ? row[c.key] : "";
-          const str = String(cell || "");
+          const str = String(cell);
           return `"${str.replace(/"/g, '""')}"`;
         })
         .join(","),
@@ -1250,7 +1424,7 @@ export default function ReportsPage() {
       {!selectedReport && (
         <ReportTypeSelector
           selectedReport={selectedReport}
-          onSelect={setSelectedReport}
+          onSelect={selectReport}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
         />
@@ -1262,7 +1436,7 @@ export default function ReportsPage() {
             <button
               type="button"
               onClick={() => {
-                setSelectedReport(null);
+                selectReport(null);
                 setFilters({});
                 setResult(null);
                 setError("");
@@ -1282,13 +1456,12 @@ export default function ReportsPage() {
           <ReportFilters
             reportId={selectedReport}
             filters={filters}
-            onChange={(key, value) =>
-              setFilters((prev) => ({ ...prev, [key]: value }))
-            }
-            onGenerate={generateReport}
+            onChange={changeFilter}
+            onGenerate={() => generateReport(1)}
             generating={generating}
             canGenerate={canGenerate}
             onClear={clearFilters}
+            filterResetKey={filterResetKey}
           />
 
           {error && (
@@ -1312,8 +1485,8 @@ export default function ReportsPage() {
               reportId={selectedReport}
               result={result}
               onExport={handleExport}
-              onPageChange={selectedReport === "sales" ? (page) => generateReport(page, salesPageSize) : undefined}
-              onPageSizeChange={selectedReport === "sales" ? (size) => { setSalesPageSize(size); generateReport(1, size); } : undefined}
+              onPageChange={["sales", "stock-movements"].includes(selectedReport) ? (page) => generateReport(page, salesPageSize) : undefined}
+              onPageSizeChange={["sales", "stock-movements"].includes(selectedReport) ? (size) => { setSalesPageSize(size); generateReport(1, size); } : undefined}
             />
           )}
 

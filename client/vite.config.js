@@ -10,6 +10,9 @@ export default defineConfig({
       "/api": {
         target: "http://127.0.0.1:5000",
         changeOrigin: true,
+        // Disable keep-alive pooling so stale connections from a server
+        // restart (node --watch) don't cause ECONNRESET on the first request.
+        agent: false,
       },
     },
   },

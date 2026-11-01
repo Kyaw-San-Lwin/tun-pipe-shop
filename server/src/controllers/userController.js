@@ -13,6 +13,11 @@ export function validateUser({ username, password, role, status }, passwordRequi
   return null;
 }
 
+export function validatePasswordReset(password) {
+  if (typeof password !== "string" || password.length < 8) return "Password must contain at least 8 characters.";
+  return null;
+}
+
 export async function listUsers(req, res, next) {
   try {
     const [users] = await pool.execute(`SELECT ${userColumns} FROM \`user\` ORDER BY username`);
@@ -81,4 +86,35 @@ export async function updateUserStatus(req, res, next) {
     if (!result.affectedRows) return res.status(404).json({ message: "User not found." });
     return res.json({ message: "User status updated." });
   } catch (error) { return next(error); }
+}
+
+export async function resetUserPassword(req, res, next) {
+  const userId = Number(req.params.id);
+  if (!Number.isSafeInteger(userId) || userId <= 0) return res.status(400).json({ message: "A valid user is required." });
+  if (userId === Number(req.user.userId)) {
+    return res.status(409).json({ message: "Use Change Password in your own profile to update your password." });
+  }
+  const message = validatePasswordReset(req.body?.password);
+  if (message) return res.status(400).json({ message });
+
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[target]] = await connection.execute(
+      "SELECT userId FROM `user` WHERE userId = ? FOR UPDATE", [userId],
+    );
+    if (!target) {
+      await connection.rollback();
+      return res.status(404).json({ message: "User not found." });
+    }
+    const passwordHash = await bcrypt.hash(req.body.password, 12);
+    await connection.execute("UPDATE `user` SET passwordHash = ? WHERE userId = ?", [passwordHash, userId]);
+    await connection.commit();
+    return res.json({ message: "Password reset successfully." });
+  } catch (error) {
+    await connection.rollback();
+    return next(error);
+  } finally {
+    connection.release();
+  }
 }

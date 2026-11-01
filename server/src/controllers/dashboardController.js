@@ -4,6 +4,44 @@ import { getAllOutstandingBalances } from "../services/customerAccountService.js
 import { getMyanmarTodayRange, getMyanmarDateISO, getMyanmarWeekStart, getMyanmarMonthStart } from "../utils/dateUtils.js";
 
 const LOW_OR_OUT_OF_STOCK = "(COALESCE(agg.totalQuantity, 0) = 0 OR (COALESCE(agg.totalQuantity, i.quantity) > 0 AND COALESCE(agg.totalQuantity, i.quantity) <= COALESCE(agg.maxReorderLevel, i.reorderLevel)))";
+const OPEN_MATERIAL_ISSUE_STATUSES_SQL = "'Pending', 'Issued', 'Partially Returned'";
+
+export async function getOpenMaterialIssueSummary(connection = pool) {
+  const [[summary]] = await connection.execute(
+    `SELECT COUNT(*) AS count, COALESCE(SUM(balance), 0) AS balance
+       FROM material_issue
+      WHERE status IN (${OPEN_MATERIAL_ISSUE_STATUSES_SQL})`,
+  );
+  return summary;
+}
+
+async function hasGoodsReceiptBatchTable(connection = pool) {
+  try {
+    const [[{ tableExists }]] = await connection.execute(
+      `SELECT EXISTS (
+         SELECT 1 FROM information_schema.TABLES
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'goods_receipt_batch'
+       ) AS tableExists`,
+    );
+    return Number(tableExists) === 1;
+  } catch {
+    return false;
+  }
+}
+
+export async function getTodayGoodsReceived(todayStart, todayEnd, connection = pool) {
+  const hasBatch = await hasGoodsReceiptBatchTable(connection);
+  if (hasBatch) {
+    return connection.execute(
+      "SELECT COUNT(DISTINCT COALESCE(gr.batchId, gr.receiptId)) AS count FROM goods_receipt gr LEFT JOIN goods_receipt_batch grb ON grb.batchId = gr.batchId WHERE gr.receivedDate >= ? AND gr.receivedDate < ? AND gr.quantity > 0 AND gr.status IN ('Received', 'Allocated') AND (grb.batchId IS NULL OR grb.receivingStatus IN ('Partially Received', 'Received'))",
+      [todayStart, todayEnd],
+    );
+  }
+  return connection.execute(
+    "SELECT COUNT(*) AS count FROM goods_receipt WHERE receivedDate >= ? AND receivedDate < ? AND status IN ('Received', 'Allocated')",
+    [todayStart, todayEnd],
+  );
+}
 
 async function getMaterialIssuePaymentExclusion() {
   const [[{ tableExists }]] = await pool.execute(
@@ -88,10 +126,7 @@ export async function getSummary(req, res, next) {
       "SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sales_return WHERE returnDate >= ? AND returnDate < ? AND status = 'Completed'",
       [todayStart, todayEnd],
     );
-    const [[todayGoodsReceived]] = await pool.execute(
-      "SELECT COUNT(*) AS count FROM goods_receipt WHERE receivedDate >= ? AND receivedDate < ? AND status IN ('Received', 'Allocated')",
-      [todayStart, todayEnd],
-    );
+    const [[todayGoodsReceived]] = await getTodayGoodsReceived(todayStart, todayEnd);
 
     const [[totalPayments]] = await pool.execute(
       "SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count FROM payment WHERE status = 'Completed'",
@@ -108,9 +143,7 @@ export async function getSummary(req, res, next) {
       "SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sales_return WHERE status = 'Completed'",
     );
 
-     const [[openMaterialIssues]] = await pool.execute(
-       "SELECT COUNT(*) AS count, COALESCE(SUM(balance), 0) AS balance FROM material_issue WHERE status != 'Returned'",
-     );
+     const openMaterialIssues = await getOpenMaterialIssueSummary();
 
      const [[pendingProcurement]] = await pool.execute(
        "SELECT COUNT(*) AS count FROM external_procurement WHERE status IN ('Requested', 'Approved')",
@@ -157,7 +190,7 @@ export async function getSummary(req, res, next) {
           todayDeliveriesCount: Number(todayDeliveries.count),
           todaySalesReturnsTotal: Number(todayReturns.total),
           todaySalesReturnsCount: Number(todayReturns.count),
-          todayGoodsReceivedCount: Number(todayGoodsReceived.count),
+          todayGoodsReceivedCount: Number(todayGoodsReceived?.count || 0),
           pendingDeliveries: Number(pendingDeliveries.count),
           completedDeliveries: Number(completedDeliveries.count),
           totalReturns: Number(totalReturns.total),
@@ -530,7 +563,7 @@ pendingOrders,
       pool.execute("SELECT COUNT(*) AS count FROM sale WHERE saleDate >= ? AND saleDate < ? AND saleType = 'Wholesale'", [todayStart, todayEnd]),
       pool.execute("SELECT COUNT(*) AS count FROM delivery WHERE deliveryDate >= ? AND deliveryDate < ? AND status = 'Delivered'", [todayStart, todayEnd]),
       pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sales_return WHERE returnDate >= ? AND returnDate < ? AND status = 'Completed'", [todayStart, todayEnd]),
-      pool.execute("SELECT COUNT(*) AS count FROM goods_receipt WHERE receivedDate >= ? AND receivedDate < ? AND status IN ('Received', 'Allocated')", [todayStart, todayEnd]),
+      getTodayGoodsReceived(todayStart, todayEnd),
       pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND status = 'Completed'", [getMyanmarWeekStart()]),
       pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sale WHERE saleDate >= ? AND status = 'Completed'", [getMyanmarMonthStart()]),
       pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total FROM sale WHERE saleType = 'Retail' AND status = 'Completed'"),
@@ -539,7 +572,7 @@ pendingOrders,
       pool.execute("SELECT COUNT(*) AS count FROM delivery WHERE status IN ('Pending', 'In Transit')"),
       pool.execute("SELECT COUNT(*) AS count FROM delivery WHERE status = 'Delivered'"),
       pool.execute("SELECT COALESCE(SUM(totalAmount), 0) AS total, COUNT(*) AS count FROM sales_return WHERE status = 'Completed'"),
-      pool.execute("SELECT COUNT(*) AS count, COALESCE(SUM(balance), 0) AS balance FROM material_issue WHERE status != 'Returned'"),
+      getOpenMaterialIssueSummary(),
       pool.execute("SELECT COUNT(*) AS count FROM external_procurement WHERE status IN ('Requested', 'Approved')"),
       pool.execute(`SELECT COUNT(*) AS count, COALESCE(SUM(s.totalAmount), 0) AS totalAmount FROM sale s WHERE s.saleType = 'Wholesale' AND s.status IN ('Draft', 'Pending', 'Confirmed')`),
 pool.execute(`SELECT COALESCE(SUM(outstandingBalance), 0) AS total FROM (SELECT c.customerId, COALESCE(sales.totalSales, 0) AS totalSales, COALESCE(payments.totalPayments, 0) AS totalPayments, COALESCE(returns.totalReturns, 0) AS totalReturns, (COALESCE(sales.totalSales, 0) - COALESCE(payments.totalPayments, 0) - COALESCE(returns.totalReturns, 0)) AS outstandingBalance FROM customer c LEFT JOIN (SELECT customerId, COALESCE(SUM(totalAmount), 0) AS totalSales FROM sale WHERE saleType = 'Wholesale' AND status = 'Completed' GROUP BY customerId) sales ON sales.customerId = c.customerId LEFT JOIN (SELECT p.customerId, COALESCE(SUM(p.amount), 0) AS totalPayments FROM payment p WHERE p.status = 'Completed' ${paymentExclusion} GROUP BY p.customerId) payments ON payments.customerId = c.customerId LEFT JOIN (SELECT s.customerId, COALESCE(SUM(sr.totalAmount), 0) AS totalReturns FROM sales_return sr JOIN sale s ON s.saleId = sr.saleId WHERE sr.status = 'Completed' GROUP BY s.customerId) returns ON returns.customerId = c.customerId HAVING outstandingBalance > 0) AS sub`),
@@ -600,13 +633,13 @@ pool.execute(`SELECT COALESCE(SUM(outstandingBalance), 0) AS total FROM (SELECT 
          todayDeliveriesCount: Number(todayDeliveries[0][0]?.count),
          todaySalesReturnsTotal: Number(todayReturns[0][0]?.total),
          todaySalesReturnsCount: Number(todayReturns[0][0]?.count),
-         todayGoodsReceivedCount: Number(todayGoodsReceived[0][0]?.count),
+         todayGoodsReceivedCount: Number(todayGoodsReceived[0][0]?.count || 0),
          pendingDeliveries: Number(pendingDeliveries[0][0]?.count),
          completedDeliveries: Number(completedDeliveries[0][0]?.count),
          totalReturns: Number(totalReturns[0][0]?.total),
          totalReturnsCount: Number(totalReturns[0][0]?.count),
-         openMaterialIssues: Number(openMaterialIssues[0][0]?.count),
-         materialIssueBalance: Number(openMaterialIssues[0][0]?.balance),
+         openMaterialIssues: Number(openMaterialIssues.count),
+         materialIssueBalance: Number(openMaterialIssues.balance),
          pendingProcurement: Number(pendingProcurement[0][0]?.count),
          pendingOrders: Number(pendingOrders[0][0]?.count),
          pendingOrdersTotal: Number(pendingOrders[0][0]?.totalAmount),

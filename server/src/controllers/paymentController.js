@@ -8,6 +8,12 @@ function positiveId(value) {
   return Number.isInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 }
 
+const paymentCustomerName = `COALESCE(c.customerName,
+  (SELECT NULLIF(s.customerNameSnapshot, '')
+     FROM payment_allocation pa JOIN sale s ON s.saleId = pa.saleId
+    WHERE pa.paymentId = p.paymentId ORDER BY pa.allocationId LIMIT 1),
+  'Walk-in customer')`;
+
 export function validatePayment(data) {
   if (!positiveId(data.customerId)) return "A valid customer is required.";
   const amount = Number(data.amount);
@@ -33,15 +39,15 @@ export async function listPayments(req, res, next) {
       values.push(method);
     }
     if (search.trim()) {
-      conditions.push("(c.customerName LIKE ? OR u.username LIKE ?)");
-      values.push(`%${search.trim()}%`, `%${search.trim()}%`);
+      conditions.push(`(${paymentCustomerName} LIKE ? OR u.username LIKE ? OR p.referenceNo LIKE ?)`);
+      values.push(`%${search.trim()}%`, `%${search.trim()}%`, `%${search.trim()}%`);
     }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const [payments] = await pool.execute(
-      `SELECT p.paymentId, p.customerId, c.customerName, p.userId, u.username, p.paymentDate,
+      `SELECT p.paymentId, p.customerId, ${paymentCustomerName} AS customerName, p.userId, u.username, p.paymentDate,
               p.amount, p.paymentMethod, p.referenceNo, p.status
        FROM payment p
-       JOIN customer c ON c.customerId = p.customerId
+       LEFT JOIN customer c ON c.customerId = p.customerId
        JOIN user u ON u.userId = p.userId
        ${where}
        ORDER BY p.paymentDate DESC, p.paymentId DESC`,
@@ -56,10 +62,10 @@ export async function listPayments(req, res, next) {
 export async function getPayment(req, res, next) {
   try {
     const [payments] = await pool.execute(
-      `SELECT p.paymentId, p.customerId, c.customerName, p.userId, u.username, p.paymentDate,
+      `SELECT p.paymentId, p.customerId, ${paymentCustomerName} AS customerName, p.userId, u.username, p.paymentDate,
               p.amount, p.paymentMethod, p.referenceNo, p.status
        FROM payment p
-       JOIN customer c ON c.customerId = p.customerId
+       LEFT JOIN customer c ON c.customerId = p.customerId
        JOIN user u ON u.userId = p.userId
        WHERE p.paymentId = ?`,
       [req.params.id],
@@ -161,10 +167,10 @@ export async function createPayment(req, res, next) {
       );
     }
     const [payment] = await connection.execute(
-      `SELECT p.paymentId, p.customerId, c.customerName, p.userId, u.username, p.paymentDate,
+      `SELECT p.paymentId, p.customerId, ${paymentCustomerName} AS customerName, p.userId, u.username, p.paymentDate,
               p.amount, p.paymentMethod, p.referenceNo, p.status
        FROM payment p
-       JOIN customer c ON c.customerId = p.customerId
+       LEFT JOIN customer c ON c.customerId = p.customerId
        JOIN user u ON u.userId = p.userId
        WHERE p.paymentId = ?`,
       [paymentId],

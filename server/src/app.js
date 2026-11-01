@@ -1,4 +1,4 @@
-import express from "express";
+﻿import express from "express";
 import cors from "cors";
 import morgan from "morgan";
 import authRoutes from "./routes/authRoutes.js";
@@ -31,6 +31,17 @@ const app = express();
 app.use(cors({ origin: process.env.CLIENT_ORIGIN || ["http://localhost:5173", "http://127.0.0.1:5173"] }));
 app.use(morgan("dev"));
 app.use(express.json());
+
+// During development (node --watch) the server restarts on file changes. The
+// Vite proxy reuses keep-alive TCP connections, so the first request after a
+// restart hits a dead socket and gets ECONNRESET. Sending "Connection: close"
+// tells the proxy not to pool the socket, eliminating the first-login failure.
+if (process.env.NODE_ENV !== "production") {
+  app.use((_req, res, next) => {
+    res.setHeader("Connection", "close");
+    next();
+  });
+}
 
 app.use((req, res, next) => {
   const originalSend = res.send;

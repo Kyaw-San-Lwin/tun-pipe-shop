@@ -67,9 +67,90 @@ function UserModal({ user, onClose, onSave }) {
   );
 }
 
+function PasswordField({ label, value, onChange, autoComplete = "new-password" }) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="relative">
+      <Input
+        label={label}
+        type={visible ? "text" : "password"}
+        autoComplete={autoComplete}
+        minLength="8"
+        value={value}
+        onChange={onChange}
+        required
+        className="pr-16"
+        containerClassName="mb-0"
+      />
+      <button
+        type="button"
+        onClick={() => setVisible((current) => !current)}
+        className="absolute right-2 top-8 rounded px-2 py-1 text-sm font-medium text-slate-600 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+        aria-label={`${visible ? "Hide" : "Show"} ${label.toLowerCase()}`}
+        aria-pressed={visible}
+      >
+        {visible ? "Hide" : "Show"}
+      </button>
+    </div>
+  );
+}
+
+function ResetPasswordModal({ user, onClose, onSave }) {
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [validationError, setValidationError] = useState("");
+  const { pending, error, run } = useAsyncSubmit();
+
+  function submit(event) {
+    event.preventDefault();
+    if (password !== confirmPassword) {
+      setValidationError("Passwords do not match.");
+      return;
+    }
+    setValidationError("");
+    run(() => onSave(user, password));
+  }
+
+  return (
+    <Modal
+      isOpen
+      onClose={onClose}
+      closeDisabled={pending}
+      title={`Reset password for ${user.username}`}
+      size="md"
+      actions={(
+        <>
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={pending}>Cancel</Button>
+          <Button type="submit" variant="primary" size="sm" form="reset-password-form" loading={pending}>{pending ? "Resetting..." : "Reset password"}</Button>
+        </>
+      )}
+    >
+      <form id="reset-password-form" onSubmit={submit} className="space-y-4">
+        <p className="text-sm text-slate-600">Set a new password for this account. The password is saved securely and is not shown again after this form closes.</p>
+        {(error || validationError) && <Alert type="error">{error || validationError}</Alert>}
+        <PasswordField
+          label="New password"
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
+        />
+        <PasswordField
+          label="Confirm new password"
+          value={confirmPassword}
+          onChange={(event) => setConfirmPassword(event.target.value)}
+        />
+      </form>
+    </Modal>
+  );
+}
+
 export default function UsersPage() {
   const [users, setUsers] = useState([]);
   const [selected, setSelected] = useState(null);
+  const [resetTarget, setResetTarget] = useState(null);
+  const [currentUserId] = useState(() => {
+    try { return Number(JSON.parse(localStorage.getItem("authUser") || "null")?.userId) || null; }
+    catch { return null; }
+  });
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -106,6 +187,15 @@ export default function UsersPage() {
     setOpen(false);
     setSelected(null);
     await load();
+  }
+
+  async function resetPassword(user, password) {
+    await apiRequest(`/users/${user.userId}/password`, {
+      method: "PATCH",
+      body: JSON.stringify({ password }),
+    });
+    setMessage(`Password reset for ${user.username}. Share the new password securely.`);
+    setResetTarget(null);
   }
 
   async function toggle(user) {
@@ -166,6 +256,7 @@ export default function UsersPage() {
                   <td className="px-6 py-4">
                     <div className="flex flex-wrap items-center gap-2">
                       <Button variant="outline" size="sm" onClick={() => { setSelected(user); setOpen(true); }}>Edit</Button>
+                      {Number(user.userId) !== currentUserId && <Button variant="secondary" size="sm" onClick={() => setResetTarget(user)}>Reset password</Button>}
                       <Button variant="destructive" size="sm" onClick={() => toggle(user)}>{user.status === "Active" ? "Deactivate" : "Activate"}</Button>
                     </div>
                   </td>
@@ -177,6 +268,7 @@ export default function UsersPage() {
       </div>
 
       {open && <UserModal user={selected} onClose={() => { setOpen(false); setSelected(null); }} onSave={save} />}
+      {resetTarget && <ResetPasswordModal user={resetTarget} onClose={() => setResetTarget(null)} onSave={resetPassword} />}
 
       <ConfirmationDialog
         isOpen={confirmOpen}

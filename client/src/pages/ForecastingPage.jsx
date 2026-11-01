@@ -73,10 +73,20 @@ function ForecastModal({ product, onClose, onRun }) {
     if (!period.trim()) {
       return;
     }
+    if ((product.units || []).length > 0 && !productUnitId) {
+      return;
+    }
     setSubmitting(true);
     const selected = models.length > 0 ? models : allModels;
     onRun({ period, models: selected, productUnitId: Number(productUnitId) }).finally(() => setSubmitting(false));
   }
+
+  const modelDescriptions = {
+    "Moving Average": "Uses the average of recent monthly sales.",
+    "Weighted Moving Average": "Gives more weight to recent months.",
+    "Linear Regression": "Fits a straight-line trend to historical sales.",
+    "Random Forest": "Uses a tree-based model to learn patterns in historical sales.",
+  };
 
   return (
     <Modal
@@ -88,51 +98,62 @@ function ForecastModal({ product, onClose, onRun }) {
         <>
           <Button variant="secondary" size="sm" onClick={onClose} disabled={submitting}>Cancel</Button>
           <Button type="submit" variant="primary" size="sm" form="forecast-form" disabled={submitting}>
-            {submitting ? "Generating..." : "Generate Forecast"}
+            {submitting ? "Generating forecast..." : "Run Forecast"}
           </Button>
         </>
       }
     >
       <form id="forecast-form" onSubmit={submit} className="space-y-4">
+        <div>
+          <p className="text-sm text-slate-600 mb-3">
+            Choose the unit, forecast period, and forecasting models. Historical monthly sales data will be used to generate predictions.
+          </p>
+        </div>
         <Select
           id="forecast-product-unit"
-          label="Product unit"
+          label="Product Unit"
           value={productUnitId}
           onChange={(event) => setProductUnitId(event.target.value)}
           options={(product.units || []).map((unit) => ({ value: unit.productUnitId, label: unit.unit }))}
           required
+          helperText="Select the selling unit for this forecast."
         />
         <Input
           id="forecast-period"
-          label="Forecast period"
+          label="Forecast Period"
           type="month"
           value={period}
           onChange={(event) => setPeriod(event.target.value)}
           required
           containerClassName="mb-0"
+          helperText="Choose how many future periods to predict. Use month format (YYYY-MM)."
         />
 
         <div>
-          <label className="block text-sm font-medium text-slate-700 mb-2">Models</label>
+          <label className="block text-sm font-medium text-slate-700 mb-1">Forecasting Models</label>
+          <p className="text-xs text-slate-600 mb-2">Models are compared using historical sales data. Lower error values usually mean better fit on the evaluated period.</p>
           <div className="space-y-2">
             {validModels.map((model) => (
-              <div key={model.value} className="flex items-center gap-2">
+              <div key={model.value} className="flex items-start gap-2">
                 <input
                   type="checkbox"
                   id={`model-${model.value}`}
                   checked={models.includes(model.value)}
                   onChange={() => toggleModel(model.value)}
+                  className="mt-1"
                 />
                 <label htmlFor={`model-${model.value}`} className="text-sm text-slate-700 cursor-pointer">
-                  {model.label}
+                  <span className="font-medium">{model.label}</span>
+                  <div className="text-xs text-slate-600">{modelDescriptions[model.value]}</div>
                 </label>
               </div>
             ))}
           </div>
           <div className="mt-2 flex gap-2">
-            <Button variant="ghost" size="sm" onClick={selectAll}>Select All</Button>
-            <Button variant="ghost" size="sm" onClick={clearAll}>Clear All</Button>
+            <Button variant="ghost" size="sm" type="button" onClick={selectAll}>Select All</Button>
+            <Button variant="ghost" size="sm" type="button" onClick={clearAll}>Clear All</Button>
           </div>
+          <p className="text-xs text-slate-500 mt-2">If none selected, all models will be run.</p>
         </div>
       </form>
     </Modal>
@@ -150,7 +171,7 @@ function HistoryModal({ product, salesHistory, onClose }) {
       data: {
         labels: salesHistory.map((row) => row.month),
         datasets: [{
-          label: "Quantity",
+          label: "Actual Sales Quantity",
           data: salesHistory.map((row) => Number(row.quantity)),
           backgroundColor: "#2563eb",
           borderRadius: 4,
@@ -160,8 +181,8 @@ function HistoryModal({ product, salesHistory, onClose }) {
         responsive: true,
         maintainAspectRatio: false,
         indexAxis: "y",
-        scales: { x: { beginAtZero: true } },
-        plugins: { legend: { display: false } },
+        scales: { x: { beginAtZero: true, title: { display: true, text: "Quantity" } }, y: { title: { display: true, text: "Month" } } },
+        plugins: { legend: { display: true } },
       },
     });
     return () => newChart.destroy();
@@ -173,13 +194,17 @@ function HistoryModal({ product, salesHistory, onClose }) {
     <Modal
       isOpen={true}
       onClose={onClose}
-      title={`Sales History: ${product.productName}`}
+      title={`Historical Sales Data: ${product.productName}`}
       size="2xl"
       actions={<Button variant="secondary" size="sm" onClick={onClose}>Close</Button>}
     >
       <p className="text-sm text-slate-600 mb-4">
-        {salesHistory.length} monthly data points from completed sales. These are
-        used as input for the forecasting models.
+        Historical Sales Data shows completed sales by month. These are used as the basis for generating forecasts.
+      </p>
+      <p className="text-sm text-slate-600 mb-4">
+        {salesHistory.length > 0
+          ? `${salesHistory.length} monthly data point(s) from completed sales are available.`
+          : "No completed sales history found for the selected product and unit."}
       </p>
       {salesHistory.length > 0 && (
         <div className="mb-6 h-64 w-full">
@@ -191,8 +216,8 @@ function HistoryModal({ product, salesHistory, onClose }) {
           <table className="w-full min-w-[500px] text-left">
             <thead className="bg-slate-50 text-sm text-slate-600">
               <tr>
-                <th className="px-4 py-3">Month</th>
-                <th className="px-4 py-3">Quantity</th>
+                <th className="px-4 py-3">Month (YYYY-MM)</th>
+                <th className="px-4 py-3">Actual Sales Quantity</th>
                 <th className="px-4 py-3">Unit</th>
               </tr>
             </thead>
@@ -208,7 +233,7 @@ function HistoryModal({ product, salesHistory, onClose }) {
           </table>
         </div>
       ) : (
-        <EmptyState title="No sales history" description="Insufficient data for forecasting." />
+        <EmptyState title="No sales history" description="No completed sales history available for this product and unit. Add sales records before running a forecast." />
       )}
     </Modal>
   );
@@ -238,7 +263,7 @@ function ForecastComparison({ forecasts, onClose, productName }) {
         labels: validForecasts.map((f) => f.modelName),
         datasets: [
           {
-            label: "Predicted Value",
+            label: "Forecasted Sales (Predicted Demand)",
             data: validForecasts.map((f) => Number(f.predictedValue)),
             backgroundColor: validForecasts.map((f) => modelColors[f.modelName] || "#64748b"),
             borderRadius: 6,
@@ -248,12 +273,12 @@ function ForecastComparison({ forecasts, onClose, productName }) {
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        scales: { y: { beginAtZero: true } },
+        scales: { y: { beginAtZero: true, title: { display: true, text: "Quantity" } }, x: { title: { display: true, text: "Forecasting Model" } } },
         plugins: {
-          legend: { display: false },
+          legend: { display: true },
           tooltip: {
             callbacks: {
-              label: (ctx) => `Predicted: ${formatNumber(ctx.raw)} units`,
+              label: (ctx) => `Forecasted sales: ${formatNumber(ctx.raw)} units`,
             },
           },
         },
@@ -263,9 +288,10 @@ function ForecastComparison({ forecasts, onClose, productName }) {
   }, [forecasts]);
 
   const sortedForecasts = [...forecasts].sort((a, b) => {
-    if (a.forecastStatus !== "Completed" && b.forecastStatus === "Completed") return 1;
-    if (a.forecastStatus !== "Completed") return -1;
-    if (b.forecastStatus !== "Completed") return -1;
+    const aCompleted = a.forecastStatus === "Completed";
+    const bCompleted = b.forecastStatus === "Completed";
+    if (aCompleted !== bCompleted) return aCompleted ? -1 : 1;
+    if (!aCompleted) return String(a.forecastStatus).localeCompare(String(b.forecastStatus));
     const aMae = a.mae !== null && a.mae !== undefined ? Number(a.mae) : Infinity;
     const bMae = b.mae !== null && b.mae !== undefined ? Number(b.mae) : Infinity;
     return aMae - bMae;
@@ -275,13 +301,16 @@ function ForecastComparison({ forecasts, onClose, productName }) {
     <Modal
       isOpen={true}
       onClose={onClose}
-      title={`Forecast Comparison: ${productName}`}
+      title={`Comparative Forecast Results: ${productName}`}
       size="3xl"
       actions={<Button variant="secondary" size="sm" onClick={onClose}>Close</Button>}
     >
+      <p className="text-sm text-slate-600 mb-4">
+        This view compares forecasting models. Historical actual sales were used to evaluate and predict future demand.
+      </p>
       {bestResult && bestResult.forecastStatus === "Completed" && (
         <Alert type="success" className="mb-4">
-          <strong>Best model:</strong> {bestResult.modelName} with predicted value of{" "}
+          <strong>Best model (lowest MAE):</strong> {bestResult.modelName} with forecasted sales of{" "}
           {formatNumber(bestResult.predictedValue)} units (MAE: {formatMetric(bestResult.mae)},
           RMSE: {formatMetric(bestResult.rmse)}).
         </Alert>
@@ -289,7 +318,7 @@ function ForecastComparison({ forecasts, onClose, productName }) {
 
       <div className="mb-6 grid gap-4 sm:grid-cols-2">
         <div className="rounded-lg bg-slate-50 p-4 text-center">
-          <p className="text-xs text-slate-500">Models Generated</p>
+          <p className="text-xs text-slate-500">Models Compared</p>
           <p className="text-2xl font-bold text-slate-800">{sortedForecasts.length}</p>
         </div>
         <div className="rounded-lg bg-slate-50 p-4 text-center">
@@ -302,7 +331,7 @@ function ForecastComparison({ forecasts, onClose, productName }) {
 
       {sortedForecasts.filter((f) => f.forecastStatus === "Completed").length > 0 && (
         <div className="mb-6 h-56 w-full">
-          <canvas ref={chartRef} aria-label="Forecast model comparison chart" />
+          <canvas ref={chartRef} aria-label="Forecast model comparison chart showing forecasted sales" />
         </div>
       )}
 
@@ -310,10 +339,10 @@ function ForecastComparison({ forecasts, onClose, productName }) {
         <table className="w-full min-w-[700px] text-left">
           <thead className="bg-slate-50 text-sm text-slate-600">
             <tr>
-              <th className="px-6 py-4">Model</th>
-              <th className="px-6 py-4">Estimated demand</th>
-              <th className="px-6 py-4"><abbr title="Mean Absolute Error: average absolute difference between predictions and observed quantities">MAE</abbr></th>
-              <th className="px-6 py-4"><abbr title="Root Mean Squared Error: prediction error measure that gives larger errors more weight">RMSE</abbr></th>
+              <th className="px-6 py-4">Forecasting Model</th>
+              <th className="px-6 py-4">Forecasted Sales</th>
+              <th className="px-6 py-4"><abbr title="Mean Absolute Error: average absolute difference between predictions and observed quantities (lower is better)">MAE</abbr></th>
+              <th className="px-6 py-4"><abbr title="Root Mean Squared Error: prediction error measure that gives larger errors more weight (lower is better)">RMSE</abbr></th>
               <th className="px-6 py-4">Status</th>
               <th className="px-6 py-4">Generated</th>
             </tr>
@@ -325,7 +354,7 @@ function ForecastComparison({ forecasts, onClose, productName }) {
                 <tr key={f.forecastId} className={isBest ? "bg-green-50" : ""}>
                   <td className="px-6 py-4 font-medium">
                     {f.modelName}
-                    {isBest && <span className="ml-2 text-xs text-green-600">\u2713 Best</span>}
+                    {isBest && <span className="ml-2 text-xs text-green-600">✓ Best (lowest MAE)</span>}
                   </td>
                   <td className="px-6 py-4">{formatNumber(f.predictedValue)}</td>
                   <td className="px-6 py-4">{formatMetric(f.mae)}</td>
@@ -340,13 +369,14 @@ function ForecastComparison({ forecasts, onClose, productName }) {
       </div>
 
       <div className="mt-6 rounded-lg bg-slate-50 p-4">
-        <h4 className="text-sm font-semibold text-slate-800 mb-2">Business Context</h4>
-        <p className="text-sm text-slate-600">
-          These are estimates based on historical sales, not guaranteed demand. Lower MAE and RMSE indicate smaller errors on evaluated data. Use the forecast for{" "}
-          {sortedForecasts[0]?.forecastPeriod || "\u2014"}. Compare it against
-          current inventory levels in the Inventory page to determine reorder needs.
-          Models with lower MAE and RMSE values are more accurate.
-        </p>
+        <h4 className="text-sm font-semibold text-slate-800 mb-2">How to read these results</h4>
+        <ul className="text-sm text-slate-600 space-y-1">
+          <li><strong>Historical Actual Sales</strong>: Past completed sales used as input.</li>
+          <li><strong>Forecasted Sales</strong>: Predicted future demand (not actual sales).</li>
+          <li><strong>MAE</strong> (Mean Absolute Error): Average absolute difference between predictions and observed quantities on evaluated data. Lower is better.</li>
+          <li><strong>RMSE</strong> (Root Mean Squared Error): Similar to MAE but gives larger errors more weight. Lower is better.</li>
+          <li><strong>Note:</strong> When models are evaluated on the same dataset and comparable scale, lower MAE/RMSE generally indicates smaller prediction errors. Use forecasts for planning and compare against current inventory.</li>
+        </ul>
       </div>
     </Modal>
   );
@@ -402,11 +432,11 @@ export default function ForecastingPage() {
     setLoadingHistory(true);
     try {
       const data = await apiRequest(`/forecast/products/${productId}?productUnitId=${productUnitId}`);
-      setSalesHistory(data.historicalData);
-      setSelectedProduct({ ...selectedProduct, ...data.product });
+      setSalesHistory(data.historicalData || []);
+      setSelectedProduct({ ...(selectedProduct || { productId, productName: "" }), ...data.product });
       setHistoryModalOpen(true);
     } catch (requestError) {
-      setError(requestError.message);
+      setError(requestError.message || "Failed to load historical sales data.");
     } finally {
       setLoadingHistory(false);
     }
@@ -416,16 +446,24 @@ export default function ForecastingPage() {
     setLoadingHistory(true);
     try {
       const data = await apiRequest(`/forecast/compare/${productId}?productUnitId=${productUnitId}`);
-      setProductForecasts(data.forecasts);
+      setProductForecasts(data.forecasts || []);
       setComparisonModalOpen(true);
     } catch (requestError) {
-      setError(requestError.message);
+      setError(requestError.message || "Failed to load forecast comparison.");
     } finally {
       setLoadingHistory(false);
     }
   }
 
   async function runForecast({ period, models, productUnitId }) {
+    if (!selectedProduct) {
+      setError("Please select a product first.");
+      return;
+    }
+    if (!period || !period.trim()) {
+      setError("A forecast period is required.");
+      return;
+    }
     try {
       await apiRequest("/forecast/run", {
         method: "POST",
@@ -436,12 +474,12 @@ export default function ForecastingPage() {
           models,
         }),
       });
-      setMessage(`Forecast generated for ${selectedProduct.productName} (${selectedProduct.units?.find((unit) => Number(unit.productUnitId) === productUnitId)?.unit || "selected unit"}).`);
+      setMessage(`Forecast generated successfully for ${selectedProduct.productName}. View results in the Forecast Results section or use Compare Models.`);
       setForecastModalOpen(false);
       const data = await apiRequest("/forecast/results");
-      setForecasts(data.forecasts);
+      setForecasts(data.forecasts || []);
     } catch (requestError) {
-      setError(requestError.message);
+      setError(requestError.message || "Forecast generation failed. Please check your selections and try again.");
     }
   }
 
@@ -463,7 +501,7 @@ export default function ForecastingPage() {
     <section>
       <PageHeader
         title="Forecasting"
-        description="Generate sales forecasts and compare forecasting models to support inventory planning."
+        description="Compare forecasting models using historical sales data to predict future demand and support inventory planning."
       />
 
       {error && (
@@ -478,10 +516,15 @@ export default function ForecastingPage() {
       )}
 
       <div className="mt-6 rounded-xl bg-white p-6 shadow">
-        <h3 className="text-lg font-semibold text-slate-800 mb-4">Run Forecast</h3>
-        <p className="text-sm text-slate-600 mb-4">
-          Select a product below and click "Run Forecast" to generate model comparisons.
-          The forecast uses historical monthly sales data to predict future demand.
+        <h3 className="text-lg font-semibold text-slate-800 mb-2">How to use forecasting</h3>
+        <ol className="list-decimal list-inside text-sm text-slate-600 space-y-1 mb-3">
+          <li>Select a product from the list below.</li>
+          <li>Review historical sales data or run a forecast for that product and unit.</li>
+          <li>Choose forecast period and models in the forecast form.</li>
+          <li>Review comparative results in Forecast Results or Compare Models to evaluate accuracy (MAE/RMSE).</li>
+        </ol>
+        <p className="text-sm text-slate-600">
+          Products shown here have completed sales history. Forecasts use historical monthly sales data.
         </p>
       </div>
 
@@ -491,17 +534,21 @@ export default function ForecastingPage() {
           label="Search products or forecasts"
           value={search}
           onChange={(event) => setSearch(event.target.value)}
-          placeholder="Search by product or model name"
+          placeholder="Search by product name or model name..."
+          helperText="Filter the products list and forecast results below."
         />
       </div>
 
       <div className="mt-6 rounded-xl bg-white p-6 shadow">
-        <h3 className="text-lg font-semibold text-slate-800 mb-4">Products Available for Forecasting</h3>
+        <h3 className="text-lg font-semibold text-slate-800 mb-2">Products Available for Forecasting</h3>
+        <p className="text-sm text-slate-600 mb-4">
+          Choose the product whose historical sales you want to forecast. Only active products with sales history are listed.
+        </p>
         {loadingProducts && <LoadingState text="Loading products..." />}
         {!loadingProducts && filteredProducts.length === 0 && (
           <EmptyState
             title="No products found"
-            description={search ? `No results for "${search}".` : "No products with sales data available."}
+            description={search ? `No results for "${search}". Try a different product name.` : "No products with sales data are available for forecasting."}
           />
         )}
         {!loadingProducts && filteredProducts.length > 0 && (
@@ -509,11 +556,11 @@ export default function ForecastingPage() {
             <table className="w-full min-w-[750px] text-left">
               <thead className="bg-slate-50 text-sm text-slate-600">
                 <tr>
-                  <th className="px-6 py-4">Product</th>
-                  <th className="px-6 py-4">Category</th>
-                  <th className="px-6 py-4">Months of Data</th>
-                  <th className="px-6 py-4">Total Quantity</th>
-                  <th className="px-6 py-4">Actions</th>
+                    <th className="px-6 py-4">Product Name</th>
+                    <th className="px-6 py-4">Category</th>
+                    <th className="px-6 py-4">Historical Data (by unit)</th>
+                    <th className="px-6 py-4">Total Quantity (historical)</th>
+                    <th className="px-6 py-4">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 text-slate-700">
@@ -522,7 +569,7 @@ export default function ForecastingPage() {
                     <td className="px-6 py-4 font-medium">{product.productName}</td>
                     <td className="px-6 py-4">{product.categoryName || "\u2014"}</td>
                   <td className="px-6 py-4">
-                    {product.units.map((unit) => <div key={unit.productUnitId}>{unit.unit}: {unit.monthsOfData}</div>)}
+                    {product.units.map((unit) => <div key={unit.productUnitId}>{unit.unit}: {unit.monthsOfData} month(s)</div>)}
                   </td>
                     <td className="px-6 py-4">
                       {product.units.map((unit) => <div key={unit.productUnitId}>{unit.unit}: {formatNumber(unit.totalQuantity)}</div>)}
@@ -541,7 +588,7 @@ export default function ForecastingPage() {
                         onClick={() => { setSelectedProduct(product); loadProductHistory(product.productId, product.units[0]?.productUnitId); }}
                         disabled={!product.units.length}
                       >
-                        View History
+                        View Historical Sales Data
                       </Button>
                       <Button
                         variant="ghost"
@@ -560,12 +607,13 @@ export default function ForecastingPage() {
       </div>
 
       <div className="mt-8">
-        <h3 className="text-lg font-semibold text-slate-800 mb-4">Forecast Results</h3>
+        <h3 className="text-lg font-semibold text-slate-800 mb-2">Forecast Results</h3>
+        <p className="text-sm text-slate-600 mb-4">Compare forecasted sales across models. Lower MAE/RMSE generally indicate smaller prediction errors when evaluated on the same dataset.</p>
         {loadingForecasts && <LoadingState text="Loading forecast results..." />}
         {!loadingForecasts && filteredForecasts.length === 0 && (
           <EmptyState
-            title="No forecast results"
-            description={search ? `No results for "${search}".` : "No forecasts have been generated yet."}
+            title="No forecast results available"
+            description={search ? `No results for "${search}".` : "No forecasts have been generated yet. Select a product and run a forecast to see results."}
           />
         )}
         {!loadingForecasts && filteredForecasts.length > 0 && (
@@ -575,13 +623,13 @@ export default function ForecastingPage() {
                 <tr>
                   <th className="px-6 py-4">Product</th>
                   <th className="px-6 py-4">Unit</th>
-                  <th className="px-6 py-4">Period</th>
-                  <th className="px-6 py-4">Model</th>
-                  <th className="px-6 py-4">Estimated demand</th>
-                  <th className="px-6 py-4"><abbr title="Mean Absolute Error: average absolute difference between predictions and observed quantities">MAE</abbr></th>
-                  <th className="px-6 py-4"><abbr title="Root Mean Squared Error: prediction error measure that gives larger errors more weight">RMSE</abbr></th>
+                  <th className="px-6 py-4">Forecast Period</th>
+                  <th className="px-6 py-4">Forecasting Model</th>
+                  <th className="px-6 py-4">Forecasted Sales</th>
+                  <th className="px-6 py-4"><abbr title="Mean Absolute Error: lower is better">MAE</abbr></th>
+                  <th className="px-6 py-4"><abbr title="Root Mean Squared Error: lower is better">RMSE</abbr></th>
                   <th className="px-6 py-4">Status</th>
-                  <th className="px-6 py-4">Date</th>
+                  <th className="px-6 py-4">Generated</th>
                   <th className="px-6 py-4">Actions</th>
                 </tr>
               </thead>
@@ -626,7 +674,7 @@ export default function ForecastingPage() {
         <HistoryModal
           product={selectedProduct}
           salesHistory={salesHistory}
-          onClose={() => { setHistoryModalOpen(false); setSelectedProduct(null); }}
+          onClose={() => { setHistoryModalOpen(false); setSelectedProduct(null); setSalesHistory([]); }}
         />
       )}
 
@@ -634,7 +682,7 @@ export default function ForecastingPage() {
         <ForecastComparison
           forecasts={productForecasts}
           productName={selectedProduct.productName}
-          onClose={() => { setComparisonModalOpen(false); setSelectedProduct(null); }}
+          onClose={() => { setComparisonModalOpen(false); setSelectedProduct(null); setProductForecasts([]); }}
         />
       )}
     </section>

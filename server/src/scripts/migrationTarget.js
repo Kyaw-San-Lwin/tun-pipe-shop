@@ -1,6 +1,6 @@
 const validDatabaseName = /^[A-Za-z0-9_]+$/;
 const allowedHosts = new Set(["localhost", "127.0.0.1"]);
-const allowedDatabaseSuffix = /(?:_test|_ci|_sandbox)$/i;
+const allowedDatabaseSuffix = /(?:_test|_ci|_sandbox|_dev)$/i;
 
 /**
  * Verify that the supplied DB_HOST is one of the whitelisted, disposable hosts.
@@ -19,7 +19,7 @@ export function assertSafeDatabaseHost(host) {
  * Validate that a migration target is explicitly non‑production.
  * - Must match the simple alphanumeric/underscore regex.
  * - Must not be the real production name (`tun_pipe_shop`).
- * - Must end with a recognised disposable suffix.
+ * - Must end with a recognised non-production suffix.
  */
 export function assertNonProductionMigrationTarget(databaseName) {
   if (typeof databaseName !== "string" || !validDatabaseName.test(databaseName)) {

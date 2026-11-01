@@ -21,6 +21,12 @@ from sklearn.ensemble import RandomForestRegressor
 WINDOW_SIZE = int(os.environ.get("MA_WINDOW_SIZE", "3"))
 WEIGHTS = [0.1, 0.3, 0.6]
 MIN_DATA_POINTS = 4
+MODEL_MIN_DATA = {
+    "Moving Average": 4,
+    "Weighted Moving Average": 4,
+    "Linear Regression": 6,
+    "Random Forest": 8,
+}
 TRAIN_SPLIT = 0.7
 
 
@@ -162,28 +168,44 @@ def weighted_moving_average_forecast(train, weights=None):
     return float(np.average(recent, weights=w_vals))
 
 
+def _build_features(series):
+    n = len(series)
+    rows = []
+    targets = []
+    for i in range(n):
+        lag1 = series[i - 1] if i - 1 >= 0 else 0.0
+        lag3 = series[i - 3] if i - 3 >= 0 else 0.0
+        window = series[max(0, i - 3):i]
+        roll = float(np.mean(window)) if len(window) > 0 else 0.0
+        rows.append([float(i), float(lag1), float(lag3), roll, float(i % 12)])
+        targets.append(float(series[i]))
+    return np.array(rows, dtype=float), np.array(targets, dtype=float)
+
+
 def linear_regression_forecast(train):
+    train = np.array(train, dtype=float)
     n = len(train)
     if n < 2:
         return float(np.mean(train)) if n > 0 else 0.0
-    x = np.arange(n).reshape(-1, 1)
-    y = np.array(train, dtype=float)
+    X, y = _build_features(train)
     model = LinearRegression()
-    model.fit(x, y)
-    next_idx = np.array([[n]])
-    return float(model.predict(next_idx)[0])
+    model.fit(X, y)
+    next_row = [[float(n), float(train[-1]), float(train[-3]) if n >= 3 else 0.0,
+                float(np.mean(train[-3:])), float(n % 12)]]
+    return float(model.predict(next_row)[0])
 
 
 def machine_learning_forecast(train):
+    train = np.array(train, dtype=float)
     n = len(train)
     if n < 2:
         return float(np.mean(train)) if n > 0 else 0.0
-    x = np.arange(n).reshape(-1, 1)
-    y = np.array(train, dtype=float)
+    X, y = _build_features(train)
     model = RandomForestRegressor(n_estimators=100, random_state=42)
-    model.fit(x, y)
-    next_idx = np.array([[n]])
-    return float(model.predict(next_idx)[0])
+    model.fit(X, y)
+    next_row = [[float(n), float(train[-1]), float(train[-3]) if n >= 3 else 0.0,
+                float(np.mean(train[-3:])), float(n % 12)]]
+    return float(model.predict(next_row)[0])
 
 
 MODEL_FUNCTIONS = {
@@ -214,6 +236,16 @@ def compare_models(df, models=None):
     results = []
     for model_name in models:
         if model_name not in MODEL_FUNCTIONS:
+            continue
+        min_points = MODEL_MIN_DATA.get(model_name, MIN_DATA_POINTS)
+        if len(df) < min_points:
+            results.append({
+                "modelName": model_name,
+                "predictedValue": 0.0,
+                "mae": 0.0,
+                "rmse": 0.0,
+                "forecastStatus": "Insufficient Data",
+            })
             continue
         func = MODEL_FUNCTIONS[model_name]
         try:

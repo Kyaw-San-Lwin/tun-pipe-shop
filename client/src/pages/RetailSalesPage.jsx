@@ -302,6 +302,8 @@ export default function RetailSalesPage() {
   const [error, setError] = useState("");
   const [completedSale, setCompletedSale] = useState(null);
   const [discount, setDiscount] = useState("");
+  const [paymentMethod, setPaymentMethod] = useState("Cash");
+  const [paymentReference, setPaymentReference] = useState("");
   const [procurementProduct, setProcurementProduct] = useState(null);
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -452,6 +454,11 @@ export default function RetailSalesPage() {
           quantity: parseNumber(line.quantity),
           unitPrice: parseNumber(line.unitPrice),
         })),
+        payment: {
+          amount: finalTotal,
+          paymentMethod,
+          referenceNo: paymentReference.trim() || null,
+        },
         notes: notes.trim(),
       };
       const data = await apiRequest("/sales", {
@@ -471,7 +478,7 @@ export default function RetailSalesPage() {
       setLines([blankLine]);
       setNotes("");
     } catch (requestError) {
-      setError(requestError.message);
+      setError(`Retail checkout was not completed. When checkout fails, the sale, payment, and stock changes roll back together. Keep this checkout open and retry with the same idempotency key; if the server committed but the response was lost, the retry returns that original transaction. ${requestError.message}`);
     } finally {
       setSubmitting(false);
     }
@@ -501,6 +508,8 @@ export default function RetailSalesPage() {
     setError("");
     setCompletedSale(null);
     setDiscount("");
+    setPaymentMethod("Cash");
+    setPaymentReference("");
     setCustomerContact({ name: "", address: "", phone: "" });
   }
 
@@ -1179,6 +1188,25 @@ export default function RetailSalesPage() {
                 })}
               </tbody>
             </table>
+          </div>
+          <div className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
+            <Select
+              label="Payment method"
+              value={paymentMethod}
+              onChange={(event) => setPaymentMethod(event.target.value)}
+              options={["Cash", "Bank Transfer", "Cheque", "Other"].map((method) => ({ value: method, label: method }))}
+              containerClassName="mb-0"
+            />
+            <Input
+              label="Payment reference (optional)"
+              value={paymentReference}
+              onChange={(event) => setPaymentReference(event.target.value)}
+              placeholder="Receipt or transfer reference"
+              containerClassName="mb-0"
+            />
+            <p className="text-sm text-slate-600 sm:col-span-2">
+              Payment due now: <strong>{formatCurrency(finalTotal)}</strong>. Retail checkout is paid in full; sale, payment, and inventory update commit together.
+            </p>
           </div>
           {notes.trim() && (
             <div className="rounded-lg bg-slate-50 px-3 py-2 text-sm">

@@ -4,12 +4,12 @@ import {
   updatePricingRule,
   updatePricingRuleStatus,
 } from "../controllers/pricingController.js";
-import { authenticate } from "../middleware/authMiddleware.js";
+import { allowRoles, authenticate } from "../middleware/authMiddleware.js";
 
 const router = Router();
 router.use(authenticate);
-router.put("/:id", updatePricingRule);
-router.delete("/:id", deletePricingRule);
-router.patch("/:id/status", updatePricingRuleStatus);
+router.put("/:id", allowRoles("Owner"), updatePricingRule);
+router.delete("/:id", allowRoles("Owner"), deletePricingRule);
+router.patch("/:id/status", allowRoles("Owner"), updatePricingRuleStatus);
 
 export default router;

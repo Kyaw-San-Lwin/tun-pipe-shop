@@ -51,8 +51,8 @@ export async function salesReport(req, res, next) {
 
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const [rows] = await pool.execute(
-      `SELECT s.saleId, s.saleDate, s.customerId, c.customerName, s.saleType,
-              s.totalAmount, s.status, u.username AS createdBy
+      `SELECT s.saleId, s.saleDate, s.customerId, COALESCE(c.customerName, s.customerNameSnapshot) AS customerName, s.saleType,
+              s.totalAmount, s.discount, s.status, u.username AS createdBy
        FROM sale s
        JOIN user u ON u.userId = s.userId
        LEFT JOIN customer c ON c.customerId = s.customerId
@@ -119,18 +119,19 @@ export async function productSalesReport(req, res, next) {
 
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const [rows] = await pool.execute(
-      `SELECT si.productId, p.productName, si.unit AS unit,
+      `SELECT si.productId, p.productName, pu.unitName AS unit,
               SUM(si.quantity) AS totalQuantity, SUM(si.subtotal) AS totalValue
        FROM sale_item si
        JOIN sale s ON s.saleId = si.saleId AND s.status = 'Completed'
        JOIN product p ON p.productId = si.productId
+       JOIN product_unit pu ON pu.productUnitId = si.productUnitId
        ${where}
-       GROUP BY si.productId, p.productName, si.unit
+       GROUP BY si.productId, p.productName, pu.unitName
        ORDER BY totalValue DESC`,
       values,
     );
     const [[totals]] = await pool.execute(
-      `SELECT COUNT(*) AS productCount, COALESCE(SUM(si.quantity), 0) AS totalQuantity, COALESCE(SUM(si.subtotal), 0) AS totalValue
+      `SELECT COUNT(DISTINCT si.productId) AS productCount, COALESCE(SUM(si.quantity), 0) AS totalQuantity, COALESCE(SUM(si.subtotal), 0) AS totalValue
        FROM sale_item si
        JOIN sale s ON s.saleId = si.saleId AND s.status = 'Completed'
        JOIN product p ON p.productId = si.productId
@@ -139,7 +140,6 @@ export async function productSalesReport(req, res, next) {
     );
     return res.json({ products: rows, summary: {
       productCount: Number(totals.productCount),
-      totalQuantity: Number(totals.totalQuantity),
       totalValue: Number(totals.totalValue),
     } });
   } catch (error) {
@@ -231,8 +231,11 @@ export async function stockMovementReport(req, res, next) {
     }
 
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-    const limit = Number(req.query.limit) || 25;
-    const offset = Number(req.query.offset) || 0;
+    const limit = Number(req.query.limit ?? 25);
+    const offset = Number(req.query.offset ?? 0);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0) {
+      return res.status(400).json({ message: "Limit must be between 1 and 100 and offset must be zero or greater." });
+    }
     const [rows] = await pool.execute(
       `SELECT m.movementId, m.inventoryId, m.productId, p.productName,
               m.warehouseId, w.warehouseName, m.productUnitId, pu.unitName AS unit,
@@ -256,7 +259,21 @@ export async function stockMovementReport(req, res, next) {
        ${where}`,
       values,
     );
-    return res.json({ movements: rows, pagination: { currentPage: Math.floor(offset / limit) + 1, pageSize: limit, totalItems: Number(countResult.total), totalPages: Math.ceil(Number(countResult.total) / limit) } });
+    const [movementTypeTotals] = await pool.execute(
+      `SELECT m.movementType, COUNT(*) AS movementCount
+       FROM inventory_movement m
+       JOIN product p ON p.productId = m.productId
+       JOIN warehouse w ON w.warehouseId = m.warehouseId
+       ${where}
+       GROUP BY m.movementType
+       ORDER BY m.movementType`,
+      values,
+    );
+    return res.json({
+      movements: rows,
+      movementTypeTotals: movementTypeTotals.map((row) => ({ ...row, movementCount: Number(row.movementCount) })),
+      pagination: { currentPage: Math.floor(offset / limit) + 1, pageSize: limit, totalItems: Number(countResult.total), totalPages: Math.ceil(Number(countResult.total) / limit) },
+    });
   } catch (error) {
     return next(error);
   }
@@ -312,31 +329,52 @@ export async function customerPaymentReport(req, res, next) {
       values.push(status);
     }
     if (search.trim()) {
-      conditions.push("c.customerName LIKE ?");
-      values.push(`%${search.trim()}%`);
+      conditions.push(`(COALESCE(c.customerName,
+        (SELECT NULLIF(s.customerNameSnapshot, '') FROM payment_allocation pa
+          JOIN sale s ON s.saleId = pa.saleId WHERE pa.paymentId = p.paymentId
+          ORDER BY pa.allocationId LIMIT 1), 'Walk-in customer') LIKE ? OR p.referenceNo LIKE ? OR EXISTS (
+        SELECT 1 FROM payment_allocation pa JOIN sale s ON s.saleId = pa.saleId
+        WHERE pa.paymentId = p.paymentId AND s.customerNameSnapshot LIKE ?
+      ))`);
+      values.push(`%${search.trim()}%`, `%${search.trim()}%`, `%${search.trim()}%`);
     }
 
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const [rows] = await pool.execute(
-      `SELECT p.paymentId, p.customerId, c.customerName, p.paymentDate,
+      `SELECT p.paymentId, p.customerId,
+              COALESCE(c.customerName,
+                (SELECT NULLIF(s.customerNameSnapshot, '') FROM payment_allocation pa
+                  JOIN sale s ON s.saleId = pa.saleId WHERE pa.paymentId = p.paymentId
+                  ORDER BY pa.allocationId LIMIT 1), 'Walk-in customer') AS customerName,
+              p.paymentDate,
               p.amount, p.paymentMethod, p.referenceNo, p.status
        FROM payment p
-       JOIN customer c ON c.customerId = p.customerId
+       LEFT JOIN customer c ON c.customerId = p.customerId
        ${where}
        ORDER BY p.paymentDate DESC, p.paymentId DESC`,
       values,
     );
     const [[totals]] = await pool.execute(
-      `SELECT COUNT(*) AS totalCount, COALESCE(SUM(amount), 0) AS totalAmount
+      `SELECT COUNT(*) AS totalCount,
+              COALESCE(SUM(CASE WHEN p.status = 'Completed' THEN p.amount ELSE 0 END), 0) AS totalAmount
        FROM payment p
-       JOIN customer c ON c.customerId = p.customerId
+       LEFT JOIN customer c ON c.customerId = p.customerId
        ${where}`,
+      values,
+    );
+    const [dailyTotals] = await pool.execute(
+      `SELECT DATE(p.paymentDate) AS paymentDate, COALESCE(SUM(p.amount), 0) AS totalAmount
+       FROM payment p
+       LEFT JOIN customer c ON c.customerId = p.customerId
+       ${where}${where ? " AND" : " WHERE"} p.status = 'Completed'
+       GROUP BY DATE(p.paymentDate)
+       ORDER BY DATE(p.paymentDate)`,
       values,
     );
     return res.json({ payments: rows, summary: {
       totalCount: Number(totals.totalCount),
       totalAmount: Number(totals.totalAmount),
-    } });
+    }, dailyTotals: dailyTotals.map((row) => ({ paymentDate: row.paymentDate, totalAmount: Number(row.totalAmount) })) });
   } catch (error) {
     return next(error);
   }
@@ -346,7 +384,7 @@ export async function outstandingBalanceReport(req, res, next) {
   try {
     const { search = "" } = req.query;
     const rows = await getAllOutstandingBalances({ search });
-    return res.json({ customers: rows });
+    return res.json({ customers: rows.filter((row) => Number(row.outstandingBalance) > 0) });
   } catch (error) {
     return next(error);
   }
@@ -377,12 +415,21 @@ export async function goodsReceivingReport(req, res, next) {
 
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const [rows] = await pool.execute(
-      `SELECT gr.receiptId, s.supplierName, p.productName, gr.quantity,
-              gr.purchaseUnit, gr.purchaseWeight, gr.unitCost, gr.receivedDate, gr.status,
+      `SELECT gr.receiptId, COALESCE(grb.batchId, gr.receiptId) AS receiptGroupId,
+              CONCAT('GR-', LPAD(COALESCE(grb.batchId, gr.receiptId), 6, '0')) AS receiptReference,
+              s.supplierName, p.productName, gr.quantity,
+              gr.quantity * gr.unitCost AS lineSubtotal,
+              pu.unitName AS purchaseUnit, gr.purchaseWeight, gr.unitCost, gr.receivedDate, gr.status,
+              gr.expectedQuantity, gr.lineNotes, grb.cargoGateName, grb.cargoGateReference,
+              grb.cargoArrivalDate, grb.transportationMethod, grb.transportationDate,
+              grb.transportationCost, grb.vehicleInformation, grb.shopArrivalDate,
+              grb.receivingStatus,
               u.username AS receivedByName
        FROM goods_receipt gr
+       LEFT JOIN goods_receipt_batch grb ON grb.batchId = gr.batchId
        JOIN supplier s ON s.supplierId = gr.supplierId
        JOIN product p ON p.productId = gr.productId
+       JOIN product_unit pu ON pu.productUnitId = gr.productUnitId
        JOIN user u ON u.userId = gr.receivedBy
        ${where}
        ORDER BY gr.receivedDate DESC, gr.receiptId DESC`,
@@ -413,20 +460,22 @@ export async function salesReturnReport(req, res, next) {
       values.push(status);
     }
     if (search.trim()) {
-      conditions.push("(s.customerName LIKE ? OR p.productName LIKE ?)");
-      values.push(`%${search.trim()}%`, `%${search.trim()}%`);
+      conditions.push("(c.customerName LIKE ? OR s.customerNameSnapshot LIKE ? OR p.productName LIKE ?)");
+      values.push(`%${search.trim()}%`, `%${search.trim()}%`, `%${search.trim()}%`);
     }
 
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const [rows] = await pool.execute(
-      `SELECT sr.returnId, sr.saleId, sr.returnDate, s.customerName,
-              p.productName, sri.quantity, sri.unit, sri.unitPrice AS returnAmount,
-              sr.reason, sr.totalAmount, sr.status
+      `SELECT sr.returnId, sri.returnItemId, sr.saleId, sr.returnDate,
+              COALESCE(c.customerName, s.customerNameSnapshot) AS customerName,
+              p.productName, sri.quantity, pu.unitName AS unit, sri.unitPrice AS returnAmount,
+              sr.reason, sri.subtotal AS totalAmount, sr.status
        FROM sales_return sr
        JOIN sale s ON s.saleId = sr.saleId
        LEFT JOIN customer c ON c.customerId = s.customerId
        LEFT JOIN sales_return_item sri ON sri.returnId = sr.returnId
        LEFT JOIN product p ON p.productId = sri.productId
+       LEFT JOIN product_unit pu ON pu.productUnitId = sri.productUnitId
        ${where}
        ORDER BY sr.returnDate DESC, sr.returnId DESC, sri.returnItemId`,
       values,
@@ -456,7 +505,7 @@ export async function deliveryReport(req, res, next) {
       values.push(status);
     }
     if (search.trim()) {
-      conditions.push("(c.customerName LIKE ? OR u.username LIKE ?)");
+      conditions.push("(c.customerName LIKE ? OR assignedUser.username LIKE ?)");
       values.push(`%${search.trim()}%`, `%${search.trim()}%`);
     }
 
@@ -464,10 +513,10 @@ export async function deliveryReport(req, res, next) {
     const [rows] = await pool.execute(
       `SELECT d.deliveryId, d.saleId, d.deliveryDate, d.deliveryAddress,
               d.deliveredQuantity, d.vehicleType, d.deliverBy, d.status,
-              c.customerName, u.username AS assignedTo
+              c.customerName, assignedUser.username AS assignedTo
        FROM delivery d
        JOIN sale s ON s.saleId = d.saleId
-       JOIN user u ON u.userId = s.userId
+       LEFT JOIN user assignedUser ON assignedUser.userId = d.assignedTo
        LEFT JOIN customer c ON c.customerId = s.customerId
        ${where}
        ORDER BY d.deliveryDate DESC, d.deliveryId DESC`,
@@ -606,8 +655,8 @@ export async function lowStockReport(req, res, next) {
        ORDER BY p.productName, w.warehouseName`,
       values,
     );
-    const [totals] = await pool.execute(
-      `SELECT COUNT(*) AS itemCount, COALESCE(SUM(i.quantity), 0) AS totalQuantity
+    const [[totals]] = await pool.execute(
+      `SELECT COUNT(*) AS itemCount
        FROM inventory i
        JOIN product p ON p.productId = i.productId
        LEFT JOIN category c ON c.categoryId = p.categoryId
@@ -615,7 +664,7 @@ export async function lowStockReport(req, res, next) {
        ${where}`,
       values,
     );
-    return res.json({ lowStock: rows, summary: { itemCount: Number(totals.itemCount), totalQuantity: Number(totals.totalQuantity) } });
+    return res.json({ lowStock: rows, summary: { itemCount: Number(totals.itemCount) } });
   } catch (error) {
     return next(error);
   }
@@ -696,14 +745,14 @@ export async function retailSalesReport(req, res, next) {
       values.push(status);
     }
     if (search.trim()) {
-      conditions.push("(c.customerName LIKE ?) OR (u.username LIKE ?)");
+      conditions.push("((c.customerName LIKE ?) OR (u.username LIKE ?))");
       values.push(`%${search.trim()}%`, `%${search.trim()}%`);
     }
 
     const where = `WHERE ${conditions.join(" AND ")}`;
     const [rows] = await pool.execute(
-      `SELECT s.saleId, s.saleDate, s.customerId, c.customerName,
-              s.totalAmount, s.status, u.username AS createdBy
+      `SELECT s.saleId, s.saleDate, s.customerId, COALESCE(c.customerName, s.customerNameSnapshot) AS customerName,
+              s.totalAmount, s.discount, s.status, u.username AS createdBy
        FROM sale s
        JOIN user u ON u.userId = s.userId
        LEFT JOIN customer c ON c.customerId = s.customerId
@@ -714,6 +763,7 @@ export async function retailSalesReport(req, res, next) {
     const [[totals]] = await pool.execute(
       `SELECT COUNT(*) AS totalCount, COALESCE(SUM(s.totalAmount), 0) AS totalAmount
        FROM sale s
+       JOIN user u ON u.userId = s.userId
        LEFT JOIN customer c ON c.customerId = s.customerId
        ${where}`,
       values,
@@ -749,17 +799,26 @@ export async function wholesaleSalesReport(req, res, next) {
       values.push(status);
     }
     if (search.trim()) {
-      conditions.push("(c.customerName LIKE ?) OR (u.username LIKE ?)");
+      conditions.push("((c.customerName LIKE ?) OR (u.username LIKE ?))");
       values.push(`%${search.trim()}%`, `%${search.trim()}%`);
     }
 
     const where = `WHERE ${conditions.join(" AND ")}`;
     const [rows] = await pool.execute(
-      `SELECT s.saleId, s.saleDate, s.customerId, c.customerName,
-              s.totalAmount, s.status, u.username AS createdBy
+      `SELECT s.saleId, s.saleDate, s.customerId, COALESCE(c.customerName, s.customerNameSnapshot) AS customerName,
+              s.totalAmount, s.discount, s.status, u.username AS createdBy,
+              COALESCE(allocations.paid, 0) AS totalPaid,
+              (s.totalAmount - COALESCE(allocations.paid, 0) - COALESCE(returns.returned, 0)) AS outstandingBalance
        FROM sale s
        JOIN user u ON u.userId = s.userId
        LEFT JOIN customer c ON c.customerId = s.customerId
+       LEFT JOIN (
+         SELECT saleId, SUM(amount) AS paid FROM payment_allocation GROUP BY saleId
+       ) allocations ON allocations.saleId = s.saleId
+       LEFT JOIN (
+         SELECT saleId, SUM(totalAmount) AS returned
+         FROM sales_return WHERE status = 'Completed' GROUP BY saleId
+       ) returns ON returns.saleId = s.saleId
        ${where}
        ORDER BY s.saleDate DESC, s.saleId DESC`,
       values,
@@ -767,6 +826,7 @@ export async function wholesaleSalesReport(req, res, next) {
     const [[totals]] = await pool.execute(
       `SELECT COUNT(*) AS totalCount, COALESCE(SUM(s.totalAmount), 0) AS totalAmount
        FROM sale s
+       JOIN user u ON u.userId = s.userId
        LEFT JOIN customer c ON c.customerId = s.customerId
        ${where}`,
       values,

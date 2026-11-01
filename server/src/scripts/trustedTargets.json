@@ -1,1 +1,10 @@
-{}
+[
+  {
+    "serverUuid": "35bf266b-6009-11ed-84bc-005056c00001",
+    "database": "tun_pipe_shop_test"
+  },
+  {
+    "serverUuid": "35bf266b-6009-11ed-84bc-005056c00001",
+    "database": "tun_pipe_shop_fresh_setup_20261031_sandbox"
+  }
+]

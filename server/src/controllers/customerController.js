@@ -2,6 +2,7 @@ import pool from "../config/db.js";
 
 const validStatuses = ["Active", "Inactive"];
 const validCustomerTypes = ["Retail", "Wholesale"];
+const MAX_CUSTOMER_PAGE_SIZE = 100;
 
 export function validateCustomer(data) {
   if (!data.customerName?.trim()) return "Customer name is required.";
@@ -31,18 +32,45 @@ export async function listCustomers(req, res, next) {
       values.push(`%${search.trim()}%`, `%${search.trim()}%`);
     }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+    const paginated = req.query.page !== undefined || req.query.pageSize !== undefined;
+    let pagination;
+    let pageValues = [];
+    if (paginated) {
+      const page = Number(req.query.page ?? 1);
+      const pageSize = Number(req.query.pageSize ?? 25);
+      if (!Number.isInteger(page) || page < 1 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > MAX_CUSTOMER_PAGE_SIZE) {
+        return res.status(400).json({ message: `Page must be positive and pageSize must be between 1 and ${MAX_CUSTOMER_PAGE_SIZE}.` });
+      }
+      const [[count]] = await pool.execute(
+        `SELECT COUNT(*) AS totalItems FROM (
+           SELECT customerId,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY CASE WHEN phone IS NULL OR TRIM(phone) = '' THEN CONCAT('customer:', customerId) ELSE phone END
+                    ORDER BY customerId
+                  ) AS rn
+           FROM customer ${where}
+         ) ranked WHERE rn = 1`,
+        values,
+      );
+      const totalItems = Number(count.totalItems);
+      pagination = { currentPage: page, pageSize, totalItems, totalPages: Math.ceil(totalItems / pageSize), maximumPageSize: MAX_CUSTOMER_PAGE_SIZE };
+      pageValues = [pageSize, (page - 1) * pageSize];
+    }
     const [customers] = await pool.execute(
-      `SELECT customerId, customerName, phone, deliveryAddress, customerType, status, createdAt, updatedAt, updatedBy
+      `SELECT customerId, customerName, phone, deliveryAddress, customerType, status, createdAt, updatedAt
        FROM (
-         SELECT customerId, customerName, phone, deliveryAddress, customerType, status, createdAt, updatedAt, updatedBy,
-                ROW_NUMBER() OVER (PARTITION BY phone ORDER BY customerId) AS rn
+         SELECT customerId, customerName, phone, deliveryAddress, customerType, status, createdAt, updatedAt,
+                ROW_NUMBER() OVER (
+                  PARTITION BY CASE WHEN phone IS NULL OR TRIM(phone) = '' THEN CONCAT('customer:', customerId) ELSE phone END
+                  ORDER BY customerId
+                ) AS rn
          FROM customer ${where}
        ) ranked
        WHERE rn = 1
-       ORDER BY customerName`,
-      values,
+       ORDER BY customerName ${paginated ? "LIMIT ? OFFSET ?" : ""}`,
+      [...values, ...pageValues],
     );
-    return res.json({ customers });
+    return res.json({ customers, ...(pagination ? { pagination } : {}) });
   } catch (error) {
     return next(error);
   }

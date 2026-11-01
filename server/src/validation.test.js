@@ -293,7 +293,11 @@ describe("validateSale discount", () => {
   });
 
   it("accepts a zero discount", () => {
-    assert.strictEqual(validateSale({ saleType: "Retail", discount: 0, items: [{ productId: 1, productUnitId: 1, quantity: 2, unitPrice: 100 }] }), null);
+    assert.strictEqual(validateSale({ saleType: "Retail", discount: 0, payment: { amount: 200, paymentMethod: "Cash" }, items: [{ productId: 1, productUnitId: 1, quantity: 2, unitPrice: 100 }] }), null);
+  });
+
+  it("requires a payment for a completed retail sale", () => {
+    assert.match(validateSale({ saleType: "Retail", discount: 0, items: [{ productId: 1, productUnitId: 1, quantity: 1, unitPrice: 100 }] }), /requires full payment/i);
   });
 
   it("accepts a positive discount", () => {

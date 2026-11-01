@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import pool from "../config/db.js";
-import { createMaterialIssue, getMaterialIssue, inspectMaterialIssueCompatibility, listMaterialIssues, validateMaterialIssue, validateMaterialIssueItem } from "./materialIssueController.js";
+import { buildMaterialIssueTransactionInsert, createMaterialIssue, getMaterialIssue, inspectMaterialIssueCompatibility, listMaterialIssues, validateMaterialIssue, validateMaterialIssueItem } from "./materialIssueController.js";
 
 test("new material issue validation only permits pending issues with lines", () => {
+  assert.match(validateMaterialIssue(null), /valid material issue request/);
+  assert.match(validateMaterialIssue([]), /valid material issue request/);
   assert.equal(validateMaterialIssue({ customerId: 1, items: [{ productId: 1 }] }), null);
   assert.match(validateMaterialIssue({ customerId: 1, status: "Issued", items: [{}] }), /start as Pending/);
   assert.match(validateMaterialIssue({ customerId: 1, items: [] }), /At least one/);
@@ -16,6 +18,22 @@ test("material issue lines require an explicit warehouse and positive whole quan
   assert.match(validateMaterialIssueItem({ ...valid, issuedQuantity: 0 }), /positive whole/);
   assert.match(validateMaterialIssueItem({ ...valid, issuedQuantity: 1.2 }), /positive whole/);
   assert.match(validateMaterialIssueItem({ ...valid, returnedQuantity: 1 }), /after the issue/);
+  assert.match(validateMaterialIssueItem(null), /valid material issue line/);
+});
+
+test("material issue ledger inserts support both migrated and line-snapshot schemas", () => {
+  const transaction = {
+    itemId: 12, warehouseId: 3, transactionType: "Issue", quantity: 4, unitPrice: 500,
+    createdBy: 1, inventoryUnitId: 8, inventoryUnitsPerUnit: 2,
+    inventoryTrackingStatus: "Tracked", inventoryQuantity: 8,
+  };
+  const current = buildMaterialIssueTransactionInsert(transaction, true);
+  assert.match(current.sql, /inventoryUnitId, inventoryUnitsPerUnit, inventoryTrackingStatus, inventoryQuantity/);
+  assert.deepEqual(current.values, [12, 8, 2, "Tracked", 8, 3, "Issue", 4, 500, 1]);
+
+  const lineSnapshotFallback = buildMaterialIssueTransactionInsert(transaction, false);
+  assert.doesNotMatch(lineSnapshotFallback.sql, /inventoryUnitId|inventoryQuantity/);
+  assert.deepEqual(lineSnapshotFallback.values, [12, 3, "Issue", 4, 500, 1]);
 });
 
 test("material issue list supports schemas without the ledger quantity column", async () => {

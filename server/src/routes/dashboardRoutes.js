@@ -10,10 +10,12 @@ import {
   getPendingDeliveries,
   getOpenMaterialIssues,
   getLatestForecasts,
+  getAllDashboardData,
 } from "../controllers/dashboardController.js";
 import { authenticate } from "../middleware/authMiddleware.js";
 
 const router = Router();
+router.get("/", authenticate, getAllDashboardData);
 router.get("/summary", authenticate, getSummary);
 router.get("/sales-by-month", authenticate, getSalesByMonth);
 router.get("/sales-by-product", authenticate, getSalesByProduct);

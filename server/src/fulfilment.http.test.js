@@ -1,6 +1,7 @@
 import "dotenv/config";
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import mysql from "mysql2/promise";
 import { TEST_DB_NAME } from "./scripts/setupTestDb.js";
@@ -44,7 +45,7 @@ if (!databaseAvailable) {
     async function resetDatabase() {
       const connection = await pool.getConnection();
       const tables = [
-        "sales_return_idempotency", "material_issue_payment_allocation", "material_issue_transaction", "goods_receipt_idempotency", "payment_idempotency", "receipt_allocation", "checkout_idempotency", "payment_allocation", "material_issue_item", "material_issue", "goods_receipt",
+        "sales_return_idempotency", "material_issue_payment_allocation", "material_issue_transaction", "goods_receipt_idempotency", "payment_idempotency", "receipt_allocation", "checkout_idempotency", "payment_allocation", "material_issue_item", "material_issue", "goods_receipt", "goods_receipt_batch",
         "external_procurement", "delivery_idempotency", "delivery_item", "delivery", "sales_return_item", "sales_return", "payment",
         "sale_fulfilment_allocation", "sale_item", "sale", "inventory_movement", "inventory",
         "supplier", "customer", "warehouse", "pricing_rule", "product_unit", "product", "category", "user",
@@ -57,6 +58,7 @@ if (!databaseAvailable) {
         await connection.query("DROP TRIGGER IF EXISTS fail_goods_receipt_insert");
         await connection.query("DROP TRIGGER IF EXISTS fail_delivery_item_insert");
         await connection.query("DROP TRIGGER IF EXISTS fail_payment_allocation_insert");
+        await connection.query("DROP TRIGGER IF EXISTS fail_material_issue_consume_insert");
         await connection.query("SET FOREIGN_KEY_CHECKS = 0");
         for (const table of tables) await connection.query(`TRUNCATE TABLE \`${table}\``);
         await connection.query("SET FOREIGN_KEY_CHECKS = 1");
@@ -98,7 +100,7 @@ if (!databaseAvailable) {
       await pool.execute("INSERT INTO product_unit (productId, unitName, unitType, conversionType, isSalesUnit, isPurchaseUnit, status) VALUES (1, 'Piece', 'Count', 'Variable', TRUE, TRUE, 'Active')");
       if (secondProduct) {
         await pool.execute("INSERT INTO product (categoryId, productName, status, updatedBy) VALUES (1, 'Second Pipe', 'Active', 1)");
-        await pool.execute("INSERT INTO product_unit (productId, unitName, unitType, conversionType, isSalesUnit, status) VALUES (2, 'Piece', 'Count', 'Variable', TRUE, 'Active')");
+        await pool.execute("INSERT INTO product_unit (productId, unitName, unitType, conversionType, isSalesUnit, isPurchaseUnit, status) VALUES (2, 'Piece', 'Count', 'Variable', TRUE, TRUE, 'Active')");
       }
       for (let index = 0; index < quantities.length; index += 1) {
         await pool.execute(
@@ -116,6 +118,7 @@ if (!databaseAvailable) {
         );
       }
       await pool.execute("INSERT INTO customer (customerName, customerType, status) VALUES ('Wholesale Customer', 'Wholesale', 'Active')");
+      await pool.execute("INSERT INTO customer (customerName, customerType, status) VALUES ('Second Wholesale Customer', 'Wholesale', 'Active')");
       return { warehouseIds: quantities.map((_, index) => index + 1) };
     }
 
@@ -150,13 +153,168 @@ if (!databaseAvailable) {
       });
     }
 
+    const receiptMetadata = {
+      cargoGateName: "Main Shop Gate",
+      cargoArrivalDate: "2026-10-30",
+      transportationMethod: "Shop Own Vehicle",
+    };
     const receiptPayload = {
+      ...receiptMetadata,
       supplierId: 1, productId: 1, productUnitId: 1, quantity: 5, unitCost: 10,
     };
 
     async function createReceipt(payload = receiptPayload, key = "goods-receipt-create-01") {
       return postJson("/api/goods-receipts", ownerToken(), payload, key);
     }
+
+    it("creates and reads one atomic multi-product receiving batch with calculated totals", async () => {
+      await createTransactionFixture({ quantities: [10], secondProduct: true });
+      await pool.execute("INSERT INTO supplier (supplierName, status) VALUES ('Test Supplier', 'Active')");
+      const payload = {
+        ...receiptMetadata,
+        supplierId: 1,
+        receivedDate: "2026-10-30",
+        notes: "Morning delivery",
+        items: [
+          { productId: 1, productUnitId: 1, quantity: 4, unitCost: 2.25 },
+          { productId: 2, productUnitId: 2, quantity: 3, unitCost: 10 },
+        ],
+      };
+      const response = await createReceipt(payload, "goods-receipt-multi-01");
+      assert.equal(response.status, 201);
+      const body = await response.json();
+      assert.equal(body.receipts.length, 2);
+      assert.equal(body.batch.totalProducts, 2);
+      assert.equal(Number(body.batch.grandTotal), 39);
+      assert.equal(body.batch.notes, "Morning delivery");
+      assert.equal(body.batch.receiptReference, `GR-${String(body.batch.batchId).padStart(6, "0")}`);
+      const replay = await createReceipt(payload, "goods-receipt-multi-01");
+      assert.equal(replay.status, 201);
+      assert.equal(replay.headers.get("Idempotency-Replayed"), "true");
+      assert.deepEqual(await replay.json(), body);
+
+      const [[stored]] = await pool.execute(
+        `SELECT COUNT(*) AS lineCount, COUNT(DISTINCT batchId) AS batchCount,
+                SUM(expectedQuantity * unitCost) AS total
+           FROM goods_receipt WHERE batchId = ?`,
+        [body.batch.batchId],
+      );
+      assert.deepEqual([Number(stored.lineCount), Number(stored.batchCount), Number(stored.total)], [2, 1, 39]);
+      const [[inventory]] = await pool.execute("SELECT SUM(quantity) AS quantity FROM inventory WHERE warehouseId = 1");
+      assert.equal(Number(inventory.quantity), 10, "receiving remains pending until allocation");
+
+      const list = await fetch(`${baseUrl}/api/goods-receipts`, { headers: { Authorization: `Bearer ${ownerToken()}` } });
+      const listBody = await list.json();
+      assert.equal(listBody.batches.length, 1);
+      assert.equal(listBody.batches[0].lines.length, 2);
+      assert.equal(Number(listBody.batches[0].grandTotal), 39);
+      const detail = await fetch(`${baseUrl}/api/goods-receipts/${body.receipt.receiptId}`, { headers: { Authorization: `Bearer ${ownerToken()}` } });
+      const detailBody = await detail.json();
+      assert.equal(detail.status, 200);
+      assert.equal(detailBody.lines.length, 2);
+      assert.equal(Number(detailBody.batch.grandTotal), 39);
+      const report = await fetch(`${baseUrl}/api/reports/goods-receiving`, { headers: { Authorization: `Bearer ${ownerToken()}` } });
+      const reportBody = await report.json();
+      const reportLines = reportBody.receipts.filter((line) => Number(line.receiptGroupId) === Number(body.batch.batchId));
+      assert.equal(report.status, 200);
+      assert.equal(reportLines.length, 2);
+      assert.deepEqual(reportLines.map((line) => Number(line.lineSubtotal)).sort((left, right) => left - right), [0, 0]);
+      assert.ok(reportLines.every((line) => line.receiptReference === body.batch.receiptReference));
+
+      const inTransit = await fetch(`${baseUrl}/api/goods-receipts/${body.receipts[0].receiptId}/status`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}` },
+        body: JSON.stringify({ status: "In Transit" }),
+      });
+      assert.equal(inTransit.status, 200);
+      const confirmed = await fetch(`${baseUrl}/api/goods-receipts/${body.receipts[0].receiptId}/status`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}` },
+        body: JSON.stringify({
+          status: "Received",
+          shopArrivalDate: "2026-10-30",
+          items: body.receipts.map((receipt) => ({ receiptId: receipt.receiptId, receivedQuantity: receipt.expectedQuantity })),
+        }),
+      });
+      assert.equal(confirmed.status, 200);
+
+      const firstAllocation = await postJson(`/api/goods-receipts/${body.receipts[0].receiptId}/allocate`, ownerToken(), {
+        productId: 1, quantity: 4, destinationType: "Warehouse", warehouseId: 1,
+      }, "goods-receipt-multi-alloc-01");
+      const secondAllocation = await postJson(`/api/goods-receipts/${body.receipts[1].receiptId}/allocate`, ownerToken(), {
+        productId: 2, quantity: 3, destinationType: "Warehouse", warehouseId: 1,
+      }, "goods-receipt-multi-alloc-02");
+      assert.equal(firstAllocation.status, 201);
+      assert.equal(secondAllocation.status, 201);
+      const [[stock]] = await pool.execute(
+        "SELECT (SELECT quantity FROM inventory WHERE productId = 1 AND productUnitId = 1 AND warehouseId = 1) AS firstProduct, (SELECT quantity FROM inventory WHERE productId = 2 AND productUnitId = 2 AND warehouseId = 1) AS secondProduct",
+      );
+      assert.deepEqual([Number(stock.firstProduct), Number(stock.secondProduct)], [14, 3]);
+      const [[movementCount]] = await pool.execute("SELECT COUNT(*) AS count FROM inventory_movement WHERE reason LIKE 'Allocated from receipt #%'");
+      assert.equal(Number(movementCount.count), 2);
+    });
+
+    it("merges repeated equal-cost product units and preserves separate cost lots", async () => {
+      await createTransactionFixture();
+      await pool.execute("INSERT INTO supplier (supplierName, status) VALUES ('Test Supplier', 'Active')");
+      const response = await createReceipt({
+        ...receiptMetadata,
+        supplierId: 1,
+        items: [
+          { productId: 1, productUnitId: 1, quantity: 1, unitCost: 10 },
+          { productId: 1, productUnitId: 1, quantity: 2, unitCost: 10 },
+          { productId: 1, productUnitId: 1, quantity: 1, unitCost: 11 },
+        ],
+      }, "goods-receipt-repeat-01");
+      assert.equal(response.status, 201);
+      const { batch } = await response.json();
+      assert.equal(batch.totalProducts, 2);
+      const [lines] = await pool.execute("SELECT expectedQuantity AS quantity, unitCost FROM goods_receipt WHERE batchId = ? ORDER BY unitCost", [batch.batchId]);
+      assert.deepEqual(lines.map((line) => [Number(line.quantity), Number(line.unitCost)]), [[3, 10], [1, 11]]);
+    });
+
+    it("rolls back the entire batch and idempotency record when one line insert fails", async () => {
+      await createTransactionFixture({ secondProduct: true });
+      await pool.execute("INSERT INTO supplier (supplierName, status) VALUES ('Test Supplier', 'Active')");
+      await pool.query(`CREATE TRIGGER fail_second_goods_receipt_line BEFORE INSERT ON goods_receipt FOR EACH ROW
+        BEGIN IF NEW.productId = 2 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'forced second line failure'; END IF; END`);
+      let response;
+      try {
+        response = await createReceipt({
+          ...receiptMetadata,
+          supplierId: 1,
+          items: [
+            { productId: 1, productUnitId: 1, quantity: 2, unitCost: 10 },
+            { productId: 2, productUnitId: 2, quantity: 1, unitCost: 5 },
+          ],
+        }, "goods-receipt-fail-second-01");
+      } finally {
+        await pool.query("DROP TRIGGER IF EXISTS fail_second_goods_receipt_line");
+      }
+      assert.equal(response.status, 500);
+      const [[state]] = await pool.execute(
+        "SELECT (SELECT COUNT(*) FROM goods_receipt) AS receipts, (SELECT COUNT(*) FROM goods_receipt_batch) AS batches, (SELECT COUNT(*) FROM goods_receipt_idempotency) AS requests",
+      );
+      assert.deepEqual([Number(state.receipts), Number(state.batches), Number(state.requests)], [0, 0, 0]);
+    });
+
+    it("rejects fractional quantities, invalid purchase units, invalid dates, and client-set receipt status", async () => {
+      await createTransactionFixture({ secondProduct: true });
+      await pool.execute("INSERT INTO supplier (supplierName, status) VALUES ('Test Supplier', 'Active')");
+      const invalidPayloads = [
+        { ...receiptPayload, quantity: 1.5 },
+        { ...receiptPayload, productUnitId: 2 },
+        { ...receiptPayload, receivedDate: "2026-02-30" },
+        { ...receiptPayload, status: "Allocated" },
+        { ...receiptPayload, unitCost: 1.001 },
+      ];
+      for (const [index, payload] of invalidPayloads.entries()) {
+        const response = await createReceipt(payload, `goods-receipt-invalid-${index}`);
+        assert.equal(response.status, 400);
+      }
+      const [[state]] = await pool.execute("SELECT COUNT(*) AS count FROM goods_receipt_batch");
+      assert.equal(Number(state.count), 0);
+    });
 
     it("creates goods receipt once and replays the original response after a lost client response", async () => {
       await createTransactionFixture();
@@ -220,6 +378,22 @@ if (!databaseAvailable) {
       const response = await createReceipt({ ...receiptPayload, quantity: 5 }, "goods-receipt-create-02");
       assert.strictEqual(response.status, 201);
       const created = (await response.json()).receipt;
+        const inTransit = await fetch(`${baseUrl}/api/goods-receipts/${created.receiptId}/status`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}` },
+          body: JSON.stringify({ status: "In Transit" }),
+        });
+        assert.strictEqual(inTransit.status, 200);
+        const confirmed = await fetch(`${baseUrl}/api/goods-receipts/${created.receiptId}/status`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}` },
+          body: JSON.stringify({
+            status: "Received",
+            shopArrivalDate: "2026-10-30",
+            items: [{ receiptId: created.receiptId, receivedQuantity: 5 }],
+          }),
+        });
+        assert.strictEqual(confirmed.status, 200);
       const allocation = await postJson(`/api/goods-receipts/${created.receiptId}/allocate`, ownerToken(), {
         productId: 1, quantity: 2, destinationType: "Warehouse", warehouseId: 1,
       }, "receipt-after-create-01");
@@ -410,7 +584,12 @@ if (!databaseAvailable) {
     }
 
     function retailPayload(items, overrides = {}) {
-      return { saleType: "Retail", customerId: null, discount: 0, items, ...overrides };
+      const discount = Number(overrides.discount || 0);
+      const payment = overrides.payment || {
+        amount: Number((items.reduce((sum, line) => sum + Number(line.quantity) * Number(line.unitPrice), 0) - discount).toFixed(2)),
+        paymentMethod: "Cash",
+      };
+      return { saleType: "Retail", customerId: null, discount: 0, items, ...overrides, payment };
     }
 
     function item(productId, productUnitId, quantity, unitPrice = 10) {
@@ -508,7 +687,7 @@ if (!databaseAvailable) {
     it("rejects manipulated staff prices and caps owner discounts at the merchandise subtotal", async () => {
       await createTransactionFixture({ quantities: [10] });
       await pool.execute("INSERT INTO pricing_rule (productId, productUnitId, customerId, pricingMethod, fixedPrice, status) VALUES (1, 1, NULL, 'Fixed', 10, 'Active')");
-      const payload = { saleType: "Retail", customerId: null, discount: 0, items: [{ productId: 1, productUnitId: 1, quantity: 2, unitPrice: 1 }] };
+      const payload = { saleType: "Retail", customerId: null, discount: 0, items: [{ productId: 1, productUnitId: 1, quantity: 2, unitPrice: 1 }], payment: { amount: 2, paymentMethod: "Cash" } };
       const staffResponse = await postSale(staffToken(), "price-staff-0001", payload);
       assert.strictEqual(staffResponse.status, 403);
       const [[staffState]] = await pool.execute("SELECT (SELECT quantity FROM inventory WHERE productId = 1 AND warehouseId = 1) AS stock, (SELECT COUNT(*) FROM sale) AS sales");
@@ -550,7 +729,7 @@ if (!databaseAvailable) {
       await createTransactionFixture({ quantities: [2] });
       await pool.execute("INSERT INTO pricing_rule (productId, productUnitId, customerId, pricingMethod, fixedPrice, status) VALUES (1, 1, NULL, 'WholesaleFixed', 12, 'Active')");
       const response = await postSale(staffToken(), "retail-price-fallback-1", {
-        saleType: "Retail", customerId: null, discount: 0, items: [{ productId: 1, productUnitId: 1, quantity: 1, unitPrice: 12 }],
+        saleType: "Retail", customerId: null, discount: 0, items: [{ productId: 1, productUnitId: 1, quantity: 1, unitPrice: 12 }], payment: { amount: 12, paymentMethod: "Cash" },
       });
       assert.strictEqual(response.status, 201);
       const [[saved]] = await pool.execute("SELECT unitPrice FROM sale_item WHERE saleId = 1");
@@ -727,6 +906,28 @@ if (!databaseAvailable) {
       assert.strictEqual(excessive.status, 400);
       const [[state]] = await pool.execute("SELECT (SELECT SUM(quantity) FROM receipt_allocation WHERE receiptId = ?) AS allocated, (SELECT quantity FROM inventory WHERE productId = 1 AND warehouseId = 1 AND productUnitId = 1) AS stock", [receipt.insertId]);
       assert.deepStrictEqual([Number(state.allocated), Number(state.stock)], [3, 5]);
+    });
+
+    it("rejects inactive destinations without leaving a transaction open", async () => {
+      await createTransactionFixture({ quantities: [0] });
+      const [supplier] = await pool.execute("INSERT INTO supplier (supplierName, status) VALUES ('Test Supplier', 'Active')");
+      const [receipt] = await pool.execute(
+        "INSERT INTO goods_receipt (supplierId, productId, productUnitId, quantity, unitCost, receivedDate, status, receivedBy) VALUES (?, 1, 1, 5, 10, '2026-10-01 10:00:00', 'Received', 1)",
+        [supplier.insertId],
+      );
+      const invalid = await postJson(`/api/goods-receipts/${receipt.insertId}/allocate`, ownerToken(), {
+        productId: 1, quantity: 1, destinationType: "Warehouse", warehouseId: 999,
+      }, "receipt-invalid-destination-01");
+      assert.equal(invalid.status, 400);
+      const valid = await postJson(`/api/goods-receipts/${receipt.insertId}/allocate`, ownerToken(), {
+        productId: 1, quantity: 1, destinationType: "Warehouse", warehouseId: 1,
+      }, "receipt-valid-destination-01");
+      assert.equal(valid.status, 201);
+      const [[state]] = await pool.execute(
+        "SELECT (SELECT COUNT(*) FROM receipt_allocation WHERE receiptId = ?) AS allocations, (SELECT quantity FROM inventory WHERE productId = 1 AND productUnitId = 1 AND warehouseId = 1) AS stock",
+        [receipt.insertId],
+      );
+      assert.deepEqual([Number(state.allocations), Number(state.stock)], [1, 1]);
     });
 
     it("serializes concurrent receipt allocations and rejects allocations on cancelled receipts", async () => {
@@ -925,6 +1126,28 @@ if (!databaseAvailable) {
       );
     }
 
+    it("allows Owners to reset another user's password and rejects Staff, self, and invalid resets", async () => {
+      await createTransactionFixture();
+      const shortPassword = await requestJson("/api/users/2/password", ownerToken(), "PATCH", { password: "short" });
+      assert.strictEqual(shortPassword.status, 400);
+      const selfReset = await requestJson("/api/users/1/password", ownerToken(), "PATCH", { password: "new-owner-password" });
+      assert.strictEqual(selfReset.status, 409);
+      const staffReset = await requestJson("/api/users/2/password", staffToken(), "PATCH", { password: "new-staff-password" });
+      assert.strictEqual(staffReset.status, 403);
+      const missingUser = await requestJson("/api/users/999/password", ownerToken(), "PATCH", { password: "new-staff-password" });
+      assert.strictEqual(missingUser.status, 404);
+
+      const reset = await requestJson("/api/users/2/password", ownerToken(), "PATCH", { password: "new-staff-password" });
+      assert.strictEqual(reset.status, 200);
+      const resetBody = await reset.json();
+      assert.equal(Object.hasOwn(resetBody, "passwordHash"), false);
+      const [[user]] = await pool.execute("SELECT passwordHash FROM `user` WHERE userId = 2");
+      assert.strictEqual(await bcrypt.compare("new-staff-password", user.passwordHash), true);
+      const login = await postJson("/api/auth/login", null, { username: "http-staff", password: "new-staff-password" });
+      assert.strictEqual(login.status, 200);
+      assert.strictEqual((await login.json()).user.userId, 2);
+    });
+
     async function createMaterialIssue() {
       return postJson("/api/material-issues", ownerToken(), {
         customerId: 1,
@@ -953,15 +1176,16 @@ if (!databaseAvailable) {
       assert.strictEqual(Number(issue.items[0].warehouseId), 1);
 
       const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
-        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}` },
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-confirm-001" },
         body: JSON.stringify({ status: "Issued" }),
       });
       assert.strictEqual(confirmed.status, 200);
       const repeatConfirm = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
-        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}` },
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-confirm-001" },
         body: JSON.stringify({ status: "Issued" }),
       });
-      assert.strictEqual(repeatConfirm.status, 409);
+      assert.strictEqual(repeatConfirm.status, 200);
+      assert.strictEqual(repeatConfirm.headers.get("Idempotency-Replayed"), "true");
 
       const collectBody = { quantity: 2, warehouseId: 2 };
       const collectPath = `/api/material-issues/${issue.issueId}/items/${issue.items[0].itemId}/collections`;
@@ -999,6 +1223,403 @@ if (!databaseAvailable) {
       ]);
     });
 
+    it("allows Staff to use the material issue lifecycle while preventing customer changes", async () => {
+      await createMaterialIssueFixture();
+      const list = await fetch(`${baseUrl}/api/material-issues`, { headers: { Authorization: `Bearer ${staffToken()}` } });
+      assert.strictEqual(list.status, 200);
+      const preview = await fetch(`${baseUrl}/api/material-issues/price-preview?productId=1&productUnitId=1&customerId=1`, {
+        headers: { Authorization: `Bearer ${ownerToken()}` },
+      });
+      assert.strictEqual(preview.status, 200);
+
+      const createdResponse = await postJson("/api/material-issues", staffToken(), {
+        customerId: 1,
+        items: [{ productId: 1, productUnitId: 1, warehouseId: 1, issuedQuantity: 3, unitPrice: 10 }],
+      }, "material-staff-create-01");
+      assert.strictEqual(createdResponse.status, 201);
+      const issue = (await createdResponse.json()).issue;
+
+      for (const token of [staffToken(), ownerToken()]) {
+        const changed = await requestJson(`/api/material-issues/${issue.issueId}`, token, "PUT", { customerId: 2 });
+        assert.strictEqual(changed.status, 409);
+      }
+      const [[association]] = await pool.execute("SELECT customerId FROM material_issue WHERE issueId = ?", [issue.issueId]);
+      assert.strictEqual(Number(association.customerId), 1);
+
+      const details = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}`, { headers: { Authorization: `Bearer ${staffToken()}` } });
+      assert.strictEqual(details.status, 200);
+      const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${staffToken()}`, "Idempotency-Key": "material-staff-confirm-01" },
+        body: JSON.stringify({ status: "Issued" }),
+      });
+      assert.strictEqual(confirmed.status, 200);
+      const collectPath = `/api/material-issues/${issue.issueId}/items/${issue.items[0].itemId}/collections`;
+      assert.strictEqual((await postJson(collectPath, staffToken(), { quantity: 1, warehouseId: 2 }, "material-staff-collect-01")).status, 200);
+      const returnPath = `/api/material-issues/${issue.issueId}/items/${issue.items[0].itemId}/returns`;
+      assert.strictEqual((await postJson(returnPath, staffToken(), { quantity: 1, warehouseId: 3 }, "material-staff-return-01")).status, 200);
+      assert.strictEqual((await postJson(`/api/material-issues/${issue.issueId}/payments`, staffToken(),
+        { amount: 10, paymentMethod: "Cash" }, "material-staff-payment-01")).status, 201);
+
+      const pending = await postJson("/api/material-issues", staffToken(), {
+        customerId: 1,
+        items: [{ productId: 1, productUnitId: 1, warehouseId: 1, issuedQuantity: 1, unitPrice: 10 }],
+      }, "material-staff-cancel-create-01");
+      const pendingIssue = (await pending.json()).issue;
+      const cancelled = await fetch(`${baseUrl}/api/material-issues/${pendingIssue.issueId}`, {
+        method: "DELETE", headers: { Authorization: `Bearer ${staffToken()}`, "Idempotency-Key": "material-staff-cancel-01" },
+      });
+      assert.strictEqual(cancelled.status, 200);
+    });
+
+    it("rejects additional collections that exceed warehouse stock without partial stock changes", async () => {
+      await createMaterialIssueFixture();
+      const issue = (await (await createMaterialIssue()).json()).issue;
+      const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-collection-stock-confirm-01" },
+        body: JSON.stringify({ status: "Issued" }),
+      });
+      assert.strictEqual(confirmed.status, 200);
+
+      const collectPath = `/api/material-issues/${issue.issueId}/items/${issue.items[0].itemId}/collections`;
+      const response = await postJson(collectPath, ownerToken(), { quantity: 11, warehouseId: 2 }, "material-collection-stock-short-01");
+      assert.strictEqual(response.status, 400);
+      const body = await response.json();
+      assert.strictEqual(body.code, "INSUFFICIENT_STOCK");
+      const [[state]] = await pool.execute(
+        `SELECT (SELECT quantity FROM inventory WHERE productId = 1 AND productUnitId = 1 AND warehouseId = 2) AS warehouseQuantity,
+                (SELECT COUNT(*) FROM material_issue_transaction WHERE itemId = ?) AS transactions`,
+        [issue.items[0].itemId],
+      );
+      assert.deepStrictEqual([Number(state.warehouseQuantity), Number(state.transactions)], [10, 1]);
+    });
+
+    it("completes collected and partially returned materials as consumed without changing stock or finance", async () => {
+      await createMaterialIssueFixture();
+      const issue = (await (await createMaterialIssue()).json()).issue;
+      const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-consume-confirm-01" },
+        body: JSON.stringify({ status: "Issued" }),
+      });
+      assert.strictEqual(confirmed.status, 200);
+      const itemId = issue.items[0].itemId;
+      const collectPath = `/api/material-issues/${issue.issueId}/items/${itemId}/collections`;
+      assert.strictEqual((await postJson(collectPath, ownerToken(), { quantity: 2, warehouseId: 2 }, "material-consume-collect-01")).status, 200);
+      const returnPath = `/api/material-issues/${issue.issueId}/items/${itemId}/returns`;
+      assert.strictEqual((await postJson(returnPath, ownerToken(), { quantity: 1, warehouseId: 3 }, "material-consume-return-01")).status, 200);
+      assert.strictEqual((await postJson(`/api/material-issues/${issue.issueId}/payments`, ownerToken(),
+        { amount: 10, paymentMethod: "Cash" }, "material-consume-payment-01")).status, 201);
+
+      const [inventoryBefore] = await pool.execute("SELECT warehouseId, quantity FROM inventory WHERE productId = 1 ORDER BY warehouseId");
+      const [[movementCountBefore]] = await pool.execute("SELECT COUNT(*) AS count FROM inventory_movement");
+      const completedResponse = await postJson(`/api/material-issues/${issue.issueId}/complete`, staffToken(), {}, "material-consume-complete-01");
+      assert.strictEqual(completedResponse.status, 200);
+      const { issue: completed, consumedQuantity } = await completedResponse.json();
+      assert.strictEqual(completed.status, "Completed");
+      assert.strictEqual(completed.completionAvailable, true);
+      assert.strictEqual(Number(consumedQuantity), 4);
+      assert.ok(completed.completedAt);
+      assert.strictEqual(Number(completed.completedBy), 2);
+      assert.strictEqual(completed.completedByName, "http-staff");
+      assert.strictEqual(Number(completed.outstandingQuantity), 0);
+      assert.strictEqual(Number(completed.balance), 30);
+      assert.strictEqual(Number(completed.paidAmount), 10);
+      assert.strictEqual(Number(completed.outstandingAmount), 30);
+      assert.deepStrictEqual([
+        Number(completed.items[0].issuedQuantity),
+        Number(completed.items[0].returnedQuantity),
+        Number(completed.items[0].consumedQuantity),
+        Number(completed.items[0].balanceQuantity),
+      ], [5, 1, 4, 0]);
+
+      const [consumeRows] = await pool.execute(
+        "SELECT quantity, sourceTransactionId FROM material_issue_transaction WHERE itemId = ? AND transactionType = 'Consume' ORDER BY transactionId",
+        [itemId],
+      );
+      assert.deepStrictEqual(consumeRows.map((row) => Number(row.quantity)), [2, 2]);
+      assert.ok(consumeRows.every((row) => row.sourceTransactionId != null));
+      const [inventoryAfter] = await pool.execute("SELECT warehouseId, quantity FROM inventory WHERE productId = 1 ORDER BY warehouseId");
+      const [[movementCountAfter]] = await pool.execute("SELECT COUNT(*) AS count FROM inventory_movement");
+      assert.deepStrictEqual(inventoryAfter.map((row) => Number(row.quantity)), inventoryBefore.map((row) => Number(row.quantity)));
+      assert.strictEqual(Number(movementCountAfter.count), Number(movementCountBefore.count));
+      const paidAfterCompletion = await postJson(`/api/material-issues/${issue.issueId}/payments`, ownerToken(),
+        { amount: 5, paymentMethod: "Cash" }, "material-consume-post-completion-payment-01");
+      assert.strictEqual(paidAfterCompletion.status, 201);
+      const postPaymentDetails = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}`, { headers: { Authorization: `Bearer ${ownerToken()}` } });
+      const { issue: afterPayment } = await postPaymentDetails.json();
+      assert.strictEqual(afterPayment.status, "Completed");
+      assert.strictEqual(Number(afterPayment.balance), 25);
+      const replay = await postJson(`/api/material-issues/${issue.issueId}/complete`, staffToken(), {}, "material-consume-complete-01");
+      assert.strictEqual(replay.status, 200);
+      assert.strictEqual(replay.headers.get("Idempotency-Replayed"), "true");
+      const conflict = await postJson(`/api/material-issues/${issue.issueId}/complete`, staffToken(), {}, "material-consume-complete-again-01");
+      assert.strictEqual(conflict.status, 409);
+      const [[finalCounts]] = await pool.execute(
+        "SELECT COUNT(*) AS consumes FROM material_issue_transaction WHERE itemId = ? AND transactionType = 'Consume'",
+        [itemId],
+      );
+      assert.strictEqual(Number(finalCounts.consumes), 2);
+    });
+
+    it("preserves excess payment and customer credit state when completing an issue", async () => {
+      await createMaterialIssueFixture();
+      const issue = (await (await createMaterialIssue()).json()).issue;
+      const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-consume-excess-confirm-01" },
+        body: JSON.stringify({ status: "Issued" }),
+      });
+      assert.strictEqual(confirmed.status, 200);
+      assert.strictEqual((await postJson(`/api/material-issues/${issue.issueId}/payments`, ownerToken(),
+        { amount: 30, paymentMethod: "Cash" }, "material-consume-excess-payment-01")).status, 201);
+      assert.strictEqual((await postJson(`/api/material-issues/${issue.issueId}/items/${issue.items[0].itemId}/returns`, ownerToken(),
+        { quantity: 1, warehouseId: 3 }, "material-consume-excess-return-01")).status, 200);
+      const response = await postJson(`/api/material-issues/${issue.issueId}/complete`, ownerToken(), {}, "material-consume-excess-complete-01");
+      assert.strictEqual(response.status, 200);
+      const { issue: completed } = await response.json();
+      assert.strictEqual(completed.status, "Completed");
+      assert.strictEqual(Number(completed.balance), -10);
+      assert.strictEqual(Number(completed.excessPayment), 10);
+      assert.strictEqual(completed.requiresOwnerResolution, true);
+      const [[finance]] = await pool.execute(
+        `SELECT (SELECT COUNT(*) FROM payment) AS payments,
+                (SELECT COALESCE(SUM(amount), 0) FROM material_issue_payment_allocation WHERE issueId = ?) AS allocations,
+                (SELECT COUNT(*) FROM payment_allocation) AS customerCredits`, [issue.issueId],
+      );
+      assert.deepStrictEqual([Number(finance.payments), Number(finance.allocations), Number(finance.customerCredits)], [1, 30, 0]);
+
+      const laterPayment = await postJson(`/api/material-issues/${issue.issueId}/payments`, ownerToken(),
+        { amount: 5, paymentMethod: "Cash" }, "material-consume-later-payment-01");
+      assert.strictEqual(laterPayment.status, 400);
+      const issueAfterPaymentAttempt = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}`, { headers: { Authorization: `Bearer ${ownerToken()}` } });
+      assert.strictEqual((await issueAfterPaymentAttempt.json()).issue.status, "Completed");
+    });
+
+    it("rejects completing a fully Returned issue without changing its return history", async () => {
+      await createMaterialIssueFixture();
+      const issue = (await (await createMaterialIssue()).json()).issue;
+      const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-consume-returned-confirm-01" },
+        body: JSON.stringify({ status: "Issued" }),
+      });
+      assert.strictEqual(confirmed.status, 200);
+      assert.strictEqual((await postJson(`/api/material-issues/${issue.issueId}/items/${issue.items[0].itemId}/returns`, ownerToken(),
+        { quantity: 3, warehouseId: 3 }, "material-consume-returned-return-01")).status, 200);
+      const rejected = await postJson(`/api/material-issues/${issue.issueId}/complete`, ownerToken(), {}, "material-consume-returned-complete-01");
+      assert.strictEqual(rejected.status, 409);
+      const [[state]] = await pool.execute(
+        `SELECT mi.status,
+                (SELECT COUNT(*) FROM material_issue_transaction WHERE itemId = ? AND transactionType = 'Return') AS returnsCount,
+                (SELECT COUNT(*) FROM material_issue_transaction WHERE itemId = ? AND transactionType = 'Consume') AS consumesCount
+           FROM material_issue mi WHERE mi.issueId = ?`,
+        [issue.items[0].itemId, issue.items[0].itemId, issue.issueId],
+      );
+      assert.deepStrictEqual([state.status, Number(state.returnsCount), Number(state.consumesCount)], ["Returned", 1, 0]);
+    });
+
+    it("serializes concurrent completion requests and replays one consumed result", async () => {
+      await createMaterialIssueFixture();
+      const issue = (await (await createMaterialIssue()).json()).issue;
+      const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-consume-race-confirm-01" },
+        body: JSON.stringify({ status: "Issued" }),
+      });
+      assert.strictEqual(confirmed.status, 200);
+      const complete = () => postJson(`/api/material-issues/${issue.issueId}/complete`, ownerToken(), {}, "material-consume-race-01");
+      const [first, second] = await Promise.all([complete(), complete()]);
+      assert.deepStrictEqual([first.status, second.status], [200, 200]);
+      assert.ok([first.headers.get("Idempotency-Replayed"), second.headers.get("Idempotency-Replayed")].includes("true"));
+      const [[counts]] = await pool.execute(
+        `SELECT (SELECT COUNT(*) FROM material_issue_transaction WHERE itemId = ? AND transactionType = 'Consume') AS consumeCount,
+                (SELECT COUNT(*) FROM inventory_movement) AS movementCount,
+                (SELECT status FROM material_issue WHERE issueId = ?) AS status`,
+        [issue.items[0].itemId, issue.issueId],
+      );
+      assert.deepStrictEqual([Number(counts.consumeCount), Number(counts.movementCount), counts.status], [1, 1, "Completed"]);
+    });
+
+    it("rolls back completion metadata and consumed ledger entries after a database failure", async () => {
+      await createMaterialIssueFixture();
+      const issue = (await (await createMaterialIssue()).json()).issue;
+      const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-consume-failure-confirm-01" },
+        body: JSON.stringify({ status: "Issued" }),
+      });
+      assert.strictEqual(confirmed.status, 200);
+      await pool.query(`CREATE TRIGGER fail_material_issue_consume_insert BEFORE INSERT ON material_issue_transaction FOR EACH ROW
+        BEGIN IF NEW.transactionType = 'Consume' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'simulated consume failure'; END IF; END`);
+      try {
+        const failed = await postJson(`/api/material-issues/${issue.issueId}/complete`, ownerToken(), {}, "material-consume-failure-01");
+        assert.strictEqual(failed.status, 500);
+        const [[state]] = await pool.execute(
+          `SELECT mi.status,mi.balance,mi.outstandingQuantity,mi.completedAt,mi.completedBy,
+                  mii.balanceQuantity,
+                  (SELECT COUNT(*) FROM material_issue_transaction WHERE itemId = mii.itemId AND transactionType = 'Consume') AS consumes
+             FROM material_issue mi JOIN material_issue_item mii ON mii.issueId = mi.issueId WHERE mi.issueId = ?`,
+          [issue.issueId],
+        );
+        assert.deepStrictEqual([state.status, Number(state.balance), Number(state.outstandingQuantity), state.completedAt, state.completedBy, Number(state.balanceQuantity), Number(state.consumes)],
+          ["Issued", 30, 3, null, null, 3, 0]);
+      } finally {
+        await pool.query("DROP TRIGGER IF EXISTS fail_material_issue_consume_insert");
+      }
+    });
+
+    it("flags excess after returns without refunding or crediting the payment", async () => {
+      await createMaterialIssueFixture();
+      const issue = (await (await createMaterialIssue()).json()).issue;
+      const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-overpay-confirm-01" },
+        body: JSON.stringify({ status: "Issued" }),
+      });
+      assert.strictEqual(confirmed.status, 200);
+      const payment = await postJson(`/api/material-issues/${issue.issueId}/payments`, ownerToken(),
+        { amount: 20, paymentMethod: "Cash" }, "material-overpay-payment-01");
+      assert.strictEqual(payment.status, 201);
+      const returned = await postJson(`/api/material-issues/${issue.issueId}/items/${issue.items[0].itemId}/returns`, ownerToken(),
+        { quantity: 3, warehouseId: 3 }, "material-overpay-return-01");
+      assert.strictEqual(returned.status, 200);
+      const { issue: details } = await returned.json();
+      assert.strictEqual(Number(details.amountPayable), 0);
+      assert.strictEqual(Number(details.paidAmount), 20);
+      assert.strictEqual(Number(details.outstandingAmount), 0);
+      assert.strictEqual(Number(details.excessPayment), 20);
+      assert.strictEqual(details.requiresOwnerResolution, true);
+      assert.strictEqual(Number(details.balance), -20);
+      const [[records]] = await pool.execute(
+        `SELECT (SELECT COUNT(*) FROM payment) AS payments,
+                (SELECT COUNT(*) FROM material_issue_payment_allocation WHERE issueId = ?) AS allocations,
+                (SELECT COUNT(*) FROM payment_allocation) AS customerCredits,
+                (SELECT amount FROM payment LIMIT 1) AS paymentAmount`, [issue.issueId],
+      );
+      assert.deepStrictEqual([Number(records.payments), Number(records.allocations), Number(records.customerCredits), Number(records.paymentAmount)], [1, 1, 0, 20]);
+    });
+
+    it("rejects payments above the current outstanding balance without creating payment records", async () => {
+      await createMaterialIssueFixture();
+      const issue = (await (await createMaterialIssue()).json()).issue;
+      const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-payment-limit-confirm-01" },
+        body: JSON.stringify({ status: "Issued" }),
+      });
+      assert.strictEqual(confirmed.status, 200);
+
+      const paymentPath = `/api/material-issues/${issue.issueId}/payments`;
+      const excessive = await postJson(paymentPath, ownerToken(), { amount: 31, paymentMethod: "Cash" }, "material-payment-limit-over-01");
+      assert.strictEqual(excessive.status, 400);
+      assert.match((await excessive.json()).message, /exceeds.*outstanding balance/i);
+      const [[empty]] = await pool.execute("SELECT COUNT(*) AS count FROM payment");
+      assert.strictEqual(Number(empty.count), 0);
+
+      const accepted = await postJson(paymentPath, ownerToken(), { amount: 20, paymentMethod: "Cash" }, "material-payment-limit-valid-01");
+      assert.strictEqual(accepted.status, 201);
+      const staleRetry = await postJson(paymentPath, ownerToken(), { amount: 20, paymentMethod: "Cash" }, "material-payment-limit-stale-01");
+      assert.strictEqual(staleRetry.status, 400);
+      assert.match((await staleRetry.json()).message, /exceeds.*outstanding balance/i);
+      const [[finalState]] = await pool.execute("SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0) AS amount FROM payment");
+      assert.deepStrictEqual([Number(finalState.count), Number(finalState.amount)], [1, 20]);
+    });
+
+    it("does not flag an excess when returns leave a positive amount payable", async () => {
+      await createMaterialIssueFixture();
+      const issue = (await (await createMaterialIssue()).json()).issue;
+      const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-balance-confirm-01" },
+        body: JSON.stringify({ status: "Issued" }),
+      });
+      assert.strictEqual(confirmed.status, 200);
+      assert.strictEqual((await postJson(`/api/material-issues/${issue.issueId}/payments`, ownerToken(),
+        { amount: 10, paymentMethod: "Cash" }, "material-balance-payment-01")).status, 201);
+      const returned = await postJson(`/api/material-issues/${issue.issueId}/items/${issue.items[0].itemId}/returns`, ownerToken(),
+        { quantity: 1, warehouseId: 3 }, "material-balance-return-01");
+      assert.strictEqual(returned.status, 200);
+      const { issue: details } = await returned.json();
+      assert.strictEqual(Number(details.amountPayable), 20);
+      assert.strictEqual(Number(details.paidAmount), 10);
+      assert.strictEqual(Number(details.outstandingAmount), 10);
+      assert.strictEqual(Number(details.excessPayment), 0);
+      assert.strictEqual(details.requiresOwnerResolution, false);
+    });
+
+    it("deletes only untouched Pending issues and preserves any issue with linked activity", async () => {
+      await createMaterialIssueFixture();
+      const untouched = (await (await createMaterialIssue()).json()).issue;
+      const untouchedDelete = await fetch(`${baseUrl}/api/material-issues/${untouched.issueId}`, {
+        method: "DELETE", headers: { Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-delete-untouched-01" },
+      });
+      assert.strictEqual(untouchedDelete.status, 200);
+      const [[deletedCounts]] = await pool.execute(
+        "SELECT (SELECT COUNT(*) FROM material_issue WHERE issueId = ?) AS issues, (SELECT COUNT(*) FROM material_issue_item WHERE issueId = ?) AS lineCount",
+        [untouched.issueId, untouched.issueId],
+      );
+      assert.deepStrictEqual([Number(deletedCounts.issues), Number(deletedCounts.lineCount)], [0, 0]);
+
+      for (const activity of ["movement", "issue-ledger", "collection-ledger", "return-ledger", "payment"]) {
+        await createMaterialIssueFixture();
+        const issue = (await (await createMaterialIssue()).json()).issue;
+        const itemId = issue.items[0].itemId;
+        if (activity === "movement") {
+          const [[inventory]] = await pool.execute("SELECT inventoryId, quantity FROM inventory WHERE productId = 1 AND productUnitId = 1 AND warehouseId = 1");
+          const quantityAfter = Number(inventory.quantity) - 1;
+          await pool.execute("UPDATE inventory SET quantity = ? WHERE inventoryId = ?", [quantityAfter, inventory.inventoryId]);
+          await pool.execute(
+            `INSERT INTO inventory_movement
+             (inventoryId, productId, warehouseId, productUnitId, quantityDelta, quantityAfter, movementType, reason, createdBy)
+             VALUES (?, 1, 1, 1, -1, ?, 'Adjustment', ?, 1)`,
+            [inventory.inventoryId, quantityAfter, `Material Issue #${issue.issueId}`],
+          );
+        } else if (activity.endsWith("ledger")) {
+          const transactionType = activity === "issue-ledger" ? "Issue"
+            : activity === "collection-ledger" ? "Collection" : "Return";
+          await pool.execute(
+            "INSERT INTO material_issue_transaction (itemId, warehouseId, transactionType, quantity, unitPrice, createdBy) VALUES (?, 1, ?, 1, 10, 1)",
+            [itemId, transactionType],
+          );
+        } else {
+          const [createdPayment] = await pool.execute(
+            "INSERT INTO payment (customerId, userId, paymentDate, amount, paymentMethod, status) VALUES (1, 1, NOW(), 5, 'Cash', 'Completed')",
+          );
+          await pool.execute(
+            "INSERT INTO material_issue_payment_allocation (issueId, paymentId, amount, createdBy) VALUES (?, ?, 5, 1)",
+            [issue.issueId, createdPayment.insertId],
+          );
+        }
+
+        const blocked = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}`, {
+          method: "DELETE", headers: { Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": `material-delete-${activity}-01` },
+        });
+        assert.strictEqual(blocked.status, 409, `${activity} should block deletion`);
+        const [[preserved]] = await pool.execute(
+          `SELECT (SELECT COUNT(*) FROM material_issue WHERE issueId = ?) AS issues,
+                  (SELECT COUNT(*) FROM material_issue_item WHERE issueId = ?) AS lineCount`,
+          [issue.issueId, issue.issueId],
+        );
+        assert.deepStrictEqual([Number(preserved.issues), Number(preserved.lineCount)], [1, 1]);
+      }
+    });
+
+    it("serializes cancellation against confirmation without deleting issued history", async () => {
+      await createMaterialIssueFixture();
+      const issue = (await (await createMaterialIssue()).json()).issue;
+      const replies = await Promise.all([
+        fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
+          method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-race-confirm-01" },
+          body: JSON.stringify({ status: "Issued" }),
+        }),
+        fetch(`${baseUrl}/api/material-issues/${issue.issueId}`, {
+          method: "DELETE", headers: { Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-race-delete-01" },
+        }),
+      ]);
+      const statuses = replies.map((response) => response.status);
+      assert.ok((statuses[0] === 200 && statuses[1] === 409) || (statuses[0] === 404 && statuses[1] === 200));
+      const [[result]] = await pool.execute(
+        `SELECT (SELECT COUNT(*) FROM material_issue WHERE issueId = ?) AS issues,
+                (SELECT COUNT(*) FROM material_issue_transaction mit JOIN material_issue_item mii ON mii.itemId = mit.itemId WHERE mii.issueId = ?) AS transactions,
+                (SELECT COUNT(*) FROM inventory_movement WHERE reason = CONCAT('Material Issue #', ?)) AS movements`,
+        [issue.issueId, issue.issueId, issue.issueId],
+      );
+      if (statuses[1] === 200) assert.deepStrictEqual([Number(result.issues), Number(result.transactions), Number(result.movements)], [0, 0, 0]);
+      else assert.deepStrictEqual([Number(result.issues), Number(result.transactions), Number(result.movements)], [1, 1, 1]);
+    });
+
     it("rolls back material issue stock when ledger recording fails", async () => {
       await createMaterialIssueFixture();
       const issue = (await (await createMaterialIssue()).json()).issue;
@@ -1012,7 +1633,7 @@ if (!databaseAvailable) {
       let response;
       try {
         response = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
-          method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}` },
+          method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": "material-confirm-fail-01" },
           body: JSON.stringify({ status: "Issued" }),
         });
       } finally {
@@ -1038,7 +1659,7 @@ if (!databaseAvailable) {
         assert.strictEqual(response.status, 201);
         const { issue } = await response.json();
         const confirmed = await fetch(`${baseUrl}/api/material-issues/${issue.issueId}/status`, {
-          method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}` },
+          method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken()}`, "Idempotency-Key": `material-confirm-${key}` },
           body: JSON.stringify({ status: "Issued" }),
         });
         assert.strictEqual(confirmed.status, 200);
@@ -1180,6 +1801,55 @@ if (!databaseAvailable) {
       assert.strictEqual(retryResponse.headers.get("Idempotency-Replayed"), "true");
       assert.strictEqual(retry.saleId, first.saleId);
       assert.deepStrictEqual([sales.count, movements.count], [1, 1]);
+    });
+
+    it("commits retail sale, full payment allocation, and stock movement once on idempotent retry", async () => {
+      await createTransactionFixture({ quantities: [6, 0, 0] });
+      const key = "retail-paid-replay-01";
+      const payload = retailPayload([item(1, 1, 2, 10)], { customerContact: { name: "Walk-in E2E" } });
+      const first = await postSale(ownerToken(), key, payload);
+      const firstBody = await first.json();
+      const replay = await postSale(ownerToken(), key, payload);
+      const replayBody = await replay.json();
+      const [[state]] = await pool.execute(
+        `SELECT (SELECT COUNT(*) FROM sale) AS sales,
+                (SELECT COUNT(*) FROM payment) AS payments,
+                (SELECT COUNT(*) FROM payment_allocation) AS allocations,
+                (SELECT quantity FROM inventory WHERE productId = 1 AND warehouseId = 1 AND productUnitId = 1) AS stock,
+                (SELECT customerId FROM payment LIMIT 1) AS paymentCustomerId,
+                (SELECT SUM(amount) FROM payment_allocation) AS allocated`,
+      );
+      assert.deepStrictEqual([first.status, replay.status], [201, 201]);
+      assert.strictEqual(replay.headers.get("Idempotency-Replayed"), "true");
+      assert.strictEqual(firstBody.saleId, replayBody.saleId);
+      assert.strictEqual(firstBody.paymentId, replayBody.paymentId);
+      assert.deepStrictEqual([Number(state.sales), Number(state.payments), Number(state.allocations), Number(state.stock), state.paymentCustomerId, Number(state.allocated)], [1, 1, 1, 4, null, 20]);
+    });
+
+    it("rolls back retail sale, stock, payment, allocation, and retry claim when payment allocation fails", async () => {
+      await createTransactionFixture({ quantities: [6, 0, 0] });
+      await pool.query(`CREATE TRIGGER fail_retail_payment_allocation
+        BEFORE INSERT ON payment_allocation FOR EACH ROW
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'simulated retail payment allocation failure'`);
+      let failed;
+      const payload = retailPayload([item(1, 1, 2, 10)]);
+      try {
+        failed = await postSale(ownerToken(), "retail-pay-rollback-01", payload);
+      } finally {
+        await pool.query("DROP TRIGGER IF EXISTS fail_retail_payment_allocation");
+      }
+      assert.strictEqual(failed.status, 500);
+      const [[state]] = await pool.execute(
+        `SELECT (SELECT COUNT(*) FROM sale) AS sales,
+                (SELECT COUNT(*) FROM payment) AS payments,
+                (SELECT COUNT(*) FROM payment_allocation) AS allocations,
+                (SELECT COUNT(*) FROM inventory_movement) AS movements,
+                (SELECT COUNT(*) FROM checkout_idempotency) AS checkoutKeys,
+                (SELECT quantity FROM inventory WHERE productId = 1 AND warehouseId = 1 AND productUnitId = 1) AS stock`,
+      );
+      assert.deepStrictEqual([Number(state.sales), Number(state.payments), Number(state.allocations), Number(state.movements), Number(state.checkoutKeys), Number(state.stock)], [0, 0, 0, 0, 0, 6]);
+      const retry = await postSale(ownerToken(), "retail-pay-rollback-01", payload);
+      assert.strictEqual(retry.status, 201, "retry can use the same key after the failed transaction was rolled back");
     });
 
     it("serializes concurrent duplicate checkout requests to one sale", async () => {

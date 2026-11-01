@@ -487,10 +487,10 @@ export default function DashboardPage() {
   }, [forecastsPage, pageSize]);
 
   useEffect(() => {
-    if (!data || !statusChartRef.current || !warehouseChartRef.current)
-      return undefined;
+    if (!data) return undefined;
+    const charts = [];
 
-    const statusChart = new Chart(statusChartRef.current, {
+    if (data.stockByStatus.length > 0 && statusChartRef.current) charts.push(new Chart(statusChartRef.current, {
       type: "doughnut",
       data: {
         labels: data.stockByStatus.map((row) => row.stockStatus),
@@ -516,9 +516,9 @@ export default function DashboardPage() {
           },
         },
       },
-    });
+    }));
 
-    const warehouseChart = new Chart(warehouseChartRef.current, {
+    if (data.stockByWarehouse.length > 0 && warehouseChartRef.current) charts.push(new Chart(warehouseChartRef.current, {
       type: "bar",
       data: {
         labels: data.stockByWarehouse.map((row) => row.warehouseName),
@@ -539,12 +539,9 @@ export default function DashboardPage() {
         scales: { y: { beginAtZero: true } },
         plugins: { legend: { display: false } },
       },
-    });
+    }));
 
-    return () => {
-      statusChart.destroy();
-      warehouseChart.destroy();
-    };
+    return () => charts.forEach((chart) => chart.destroy());
   }, [data]);
 
   useEffect(() => {
@@ -794,20 +791,21 @@ export default function DashboardPage() {
               <h3 className="text-lg font-semibold text-slate-800">
                 Stock by status
               </h3>
-              <div className="mt-4 h-64">
-                <canvas ref={statusChartRef} aria-label="Stock status chart" />
-              </div>
+              {data.stockByStatus.length > 0 ? (
+                <div className="mt-4 h-64">
+                  <canvas ref={statusChartRef} aria-label="Stock status chart" />
+                </div>
+              ) : <EmptyState title="No stock status data" description="Inventory records will appear here when stock is available." />}
             </article>
             <article className="rounded-xl bg-white p-6 shadow">
               <h3 className="text-lg font-semibold text-slate-800">
                 Stock by warehouse
               </h3>
-              <div className="mt-4 h-64">
-                <canvas
-                  ref={warehouseChartRef}
-                  aria-label="Stock by warehouse chart"
-                />
-              </div>
+              {data.stockByWarehouse.length > 0 ? (
+                <div className="mt-4 h-64">
+                  <canvas ref={warehouseChartRef} aria-label="Stock by warehouse chart" />
+                </div>
+              ) : <EmptyState title="No warehouse data" description="Warehouse inventory records will appear here when stock is recorded." />}
             </article>
           </div>
 
@@ -816,17 +814,17 @@ export default function DashboardPage() {
               <h3 className="text-lg font-semibold text-slate-800">
                 Sales by month (last 12 months)
               </h3>
-              <div className="mt-4 h-64">
-                <canvas ref={salesChartRef} aria-label="Sales by month chart" />
-              </div>
+              {monthlySales.length > 0 ? (
+                <div className="mt-4 h-64"><canvas ref={salesChartRef} aria-label="Sales by month chart" /></div>
+              ) : <EmptyState title="No sales data" description="Completed sales will appear here by month." />}
             </article>
             <article className="rounded-xl bg-white p-6 shadow">
               <h3 className="text-lg font-semibold text-slate-800">
                 Top selling products by value
               </h3>
-              <div className="mt-4 h-64">
-                <canvas ref={productChartRef} aria-label="Top products chart" />
-              </div>
+              {topProducts.length > 0 ? (
+                <div className="mt-4 h-64"><canvas ref={productChartRef} aria-label="Top products chart" /></div>
+              ) : <EmptyState title="No product sales data" description="Product sales will appear here after completed sales." />}
             </article>
           </div>
 
