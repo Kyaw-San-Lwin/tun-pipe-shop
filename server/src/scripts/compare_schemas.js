@@ -1,14 +1,19 @@
+import 'dotenv/config';
 import mysql from 'mysql2/promise';
 
 async function main() {
-  const db1 = process.argv[2] || 'tun_pipe_shop';
+  const db1 = process.argv[2] || process.env.DB_NAME || 'tun_pipe_shop';
   const db2 = process.argv[3] || 'tun_pipe_shop_fresh_setup_20261031_sandbox';
 
+  if (!process.env.DB_USER || !process.env.DB_PASSWORD) {
+    throw new Error('DB_USER and DB_PASSWORD environment variables are required.');
+  }
+
   const c = await mysql.createConnection({
-    host: 'localhost',
-    port: 3306,
-    user: 'root',
-    password: 'kyaw7373'
+    host: process.env.DB_HOST || 'localhost',
+    port: Number(process.env.DB_PORT || 3306),
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD
   });
 
   const [t1] = await c.query("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'", [db1]);

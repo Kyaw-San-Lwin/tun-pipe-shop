@@ -83,7 +83,7 @@ Tun Pipe Shop is a web-based retail and wholesale management system designed for
 | File | Purpose |
 |------|---------|
 | `001_initial_schema.sql` | Core tables: `user`, `category`, `product`, `product_unit`, `warehouse`, `inventory`, `inventory_movement` |
-| `002_sample_users.sql` | Seeds Owner (`owner`/`TunPipe@2026`) and Staff users |
+| `002_sample_users.sql` | Optional sample Owner and Staff seed users (for local setup, configure `SEED_OWNER_USERNAME` and `SEED_OWNER_PASSWORD` in `server/.env` and run `npm run seed:owner`) |
 | `003_timebox1_migration.sql` | Idempotent migrations for foreign keys, constraints, integer quantities, stock status column removal |
 | `004_timebox3_forecast_migration.sql` | Adds `forecast` table for demand predictions |
 | `005_timebox4_sales_discount_customer_pricing.sql` | Adds `discount`, `customer pricing`, `delivery` columns |
@@ -468,7 +468,7 @@ Each level provides clear context: the Warehouse Detail page shows warehouse inf
 - **SQL injection**: Parameterized queries throughout (using `?` placeholders)
 - **CORS**: Restricted to `CLIENT_ORIGIN` (localhost:5173 in dev)
 - **Error handling**: Generic error messages in production (stack traces logged server-side only)
-- **Development credentials**: Owner/Staff accounts seeded by `002_sample_users.sql`; the password must be rotated before external demonstration
+- **Account provisioning**: Owner accounts are provisioned via `npm run seed:owner` inside `server/` using `SEED_OWNER_USERNAME` and `SEED_OWNER_PASSWORD` from `server/.env` (`002_sample_users.sql` is deprecated)
 
 ---
 

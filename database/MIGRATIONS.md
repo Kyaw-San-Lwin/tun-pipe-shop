@@ -41,7 +41,7 @@ npm run db:test:reset
 
 ## Historical files and discrepancies
 
-The tracked root-level files `001`–`019` and `100` are retained as historical deployment/upgrade scripts; they are not replayed by the fresh-install runner. `002_sample_users.sql` is seed data, `101_cleanup_future_dates.sql` deletes business rows, and `102_verify_cleanup.sql` is a verification script. Some historical scripts hard-code `USE tun_pipe_shop`; do not point them at a test or production schema without a separately reviewed adaptation.
+The tracked root-level files `001`–`019` and `100` are retained as historical deployment/upgrade scripts; they are not replayed by the fresh-install runner. `002_sample_users.sql` is deprecated (use `npm run seed:owner` in `server/` instead), `101_cleanup_future_dates.sql` deletes business rows, and `102_verify_cleanup.sql` is a verification script. Some historical scripts hard-code `USE tun_pipe_shop`; do not point them at a test or production schema without a separately reviewed adaptation.
 
 The old test bootstrap supplied an independent, final-state schema that the root migration history did not create. In particular, `007_product_unit_transaction_tables.sql` updates `sale_item`, `sales_return_item`, `material_issue_item`, `goods_receipt`, `receipt_allocation`, `external_procurement`, and `delivery` before ensuring those tables exist. `019_financial_inventory_integrity.sql` presupposes `supplier` and `goods_receipt`. Root migrations `010`, `015`, and `018` also add schema state not consistently represented in the old bootstrap. The canonical baseline now includes these application prerequisites directly and in dependency order; it does not replay unsafe data-conversion scripts on a clean install.
 

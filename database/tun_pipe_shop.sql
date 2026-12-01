@@ -1122,7 +1122,7 @@ CREATE TABLE `user` (
 
 LOCK TABLES `user` WRITE;
 /*!40000 ALTER TABLE `user` DISABLE KEYS */;
-INSERT INTO `user` VALUES (1,'kyaw','$2b$12$ocXoHHlo3SbKDNxFRNgJCO1oAPedOVDDzosGeo01wPzYiVNFabMCu','Owner','Active','2026-09-19 10:11:56','2026-10-24 10:49:32'),(2,'staff','$2b$12$btj8YcQe8h0dO8Cxd4pB9.8.WDPSMYmOVqGp3tuDCluavoQRvFkz2','Staff','Active','2026-09-20 11:46:14','2026-09-20 11:46:14'),(10001,'owner1','$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy','Owner','Active','2026-01-05 08:00:00','2026-09-22 02:02:23'),(10002,'owner2','$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy','Owner','Active','2026-01-06 08:00:00','2026-09-22 02:02:35'),(10003,'staff1','$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy','Staff','Active','2026-01-10 08:30:00','2026-09-22 02:02:45'),(10004,'staff2','$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy','Staff','Active','2026-01-10 08:35:00','2026-09-22 02:02:53'),(10005,'staff3','$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy','Staff','Active','2026-02-01 08:00:00','2026-09-24 00:52:40'),(10006,'owner','$2b$12$GU3MuT0gPHEGganb4XP4aO7QY8w3Dm5KSjZjYIh.8tbRsfUWRuUy2','Owner','Active','2026-10-26 02:10:02','2026-10-26 02:10:02');
+-- User account rows omitted for security; run 'npm run seed:owner' in server/ after import.
 /*!40000 ALTER TABLE `user` ENABLE KEYS */;
 UNLOCK TABLES;
 
