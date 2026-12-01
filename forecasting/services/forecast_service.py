@@ -9,6 +9,7 @@ Models: Moving Average, Weighted Moving Average, Linear Regression, Random Fores
 Evaluation: MAE, RMSE using chronological hold-out validation
 """
 
+import json
 import os
 from datetime import datetime
 
@@ -91,7 +92,7 @@ def prepare_sales_data(raw_rows):
     unit_name = units[0]
 
     monthly = df.groupby("month")["quantity"].sum().reset_index()
-    monthly.rename(columns={"month": "period", "quantity": "quantity"}, inplace=True)
+    monthly = monthly.rename(columns={"month": "period", "quantity": "quantity"})
     complete_periods = pd.period_range(monthly["period"].min(), monthly["period"].max(), freq="M")
     monthly = (monthly.set_index("period").reindex(complete_periods, fill_value=0)
               .rename_axis("period").reset_index())
@@ -160,6 +161,8 @@ def weighted_moving_average_forecast(train, weights=None):
     if weights is None:
         weights = WEIGHTS
     w = min(len(weights), len(train))
+    if w == 0:
+        return 0.0
     recent = train[-w:]
     w_vals = weights[-w:]
     total_weight = sum(w_vals)
